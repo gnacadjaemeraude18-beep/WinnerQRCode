@@ -48,7 +48,9 @@ function render() {
   actions.append(test, del); form.append(actions);
   form.onsubmit = (e) => { e.preventDefault();
     const body = { provider: prov.value, mode: mode.value, enabled: cb.checked }; if (key.value) body.secret_key = key.value.trim();
-    act(() => send("PUT", body), cb.checked ? "Enregistré et activé : vos clients peuvent payer par Mobile Money." : "Enregistré."); };
+    (async () => { try { st = await send("PUT", body);
+      msgText = st.warning ? `Enregistré et activé, mais attention : ${st.warning}` : cb.checked ? "Enregistré et activé : vos clients peuvent payer par Mobile Money." : "Enregistré.";
+      msgBad = !!st.warning; } catch (e) { msgText = e.message; msgBad = true; } render(); })(); };
   main.append(form);
 
   const hook = el("div", "card"); hook.append(el("h2", "", "Adresse de notification (webhook)"));

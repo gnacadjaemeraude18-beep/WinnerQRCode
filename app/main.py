@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .images import BadImage, clean_logo, clean_photo
-from .payments import CURRENCY, FedaPay, PaymentError
+from .payments import CURRENCY, FedaPay, KeyRefused, PaymentError
 from .secrets_box import SecretsBox, generate_key
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
 from .auth import check_password, hash_password, new_token, token_hash, verify_password
@@ -921,8 +921,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 conn.execute("UPDATE payments SET status = 'failed' WHERE id = ? AND status = 'created'", (pay["id"],))
             return "failed"
         if st.state != "paid":
+            security_log.info("paiement %s : pas encore payé (statut du service : %s)", pay["id"], st.detail)
             return "created"
-        if st.amount != pay["amount"] or st.currency != pay["currency"]:
+        # Devise : on refuse une devise DIFFÉRENTE, mais on accepte qu'elle ne soit pas précisée (nous avons créé la
+        # transaction en XOF). Le montant, lui, doit toujours correspondre exactement.
+        if st.amount != pay["amount"] or st.currency not in ("", pay["currency"]):
             # De l'argent est arrivé, mais pas ce qui était attendu : on ne règle PAS la commande, on le signale.
             security_log.error("paiement %s : montant ou devise inattendus (%s %s, attendu %s %s)",
                                pay["id"], st.amount, st.currency, pay["amount"], pay["currency"])
@@ -1042,19 +1045,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                     else "Cette clé est une clé RÉELLE : choisissez le mode « Réel », ou utilisez la clé de test de votre compte sandbox.")
         secret_enc = box.encrypt(body.secret_key) if body.secret_key else current["secret_enc"]
         hint = body.secret_key[-4:] if body.secret_key else current["key_hint"]
-        if body.enabled:   # on n'active jamais une clé qui ne marche pas
+        warning = None
+        if body.enabled:   # on n'active jamais une clé que le service REFUSE ; une réponse inattendue ne bloque pas, elle prévient
             try:
                 secret = body.secret_key or box.decrypt(current["secret_enc"])
                 app.state.providers[body.provider](body.mode).check_key(secret)
-            except (PaymentError, ValueError) as e:
+            except (KeyRefused, ValueError) as e:
                 raise HTTPException(400, f"Activation refusée : {e}")
+            except PaymentError as e:
+                security_log.warning("vérification de la clé non concluante (restaurant %s) : %s", rid, e)
+                warning = (f"la vérification automatique n'a pas pu confirmer la clé ({e}). Ce n'est pas forcément un problème : "
+                           "faites un paiement de test pour vérifier que tout fonctionne.")
         with tx():
             conn.execute(
                 "INSERT INTO payment_settings(restaurant_id, provider, mode, secret_enc, key_hint, enabled) VALUES (?,?,?,?,?,?) "
                 "ON CONFLICT(restaurant_id) DO UPDATE SET provider=excluded.provider, mode=excluded.mode, "
                 "secret_enc=excluded.secret_enc, key_hint=excluded.key_hint, enabled=excluded.enabled, updated_at=datetime('now')",
                 (rid, body.provider, body.mode, secret_enc, hint, int(body.enabled)))
-        return settings_view(rid, request)
+        view = settings_view(rid, request)
+        if warning:
+            view["warning"] = warning
+        return view
 
     @app.post("/api/payments/settings/test")
     def test_pay_settings(actor: sqlite3.Row = Depends(require())):

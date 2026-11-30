@@ -105,8 +105,9 @@ Il n'a jamais parlé au vrai service. Faites ceci avec un compte **de test** (sa
 1. Créez un compte **Sandbox** FedaPay. Chez eux, le test et le réel sont **deux comptes séparés** (pas un interrupteur dans un même compte) : utilisez la page d'inscription Sandbox indiquée dans leur guide de démarrage (docs.fedapay.com). Puis, dans le menu latéral, section « API » : copiez la **clé secrète de test**, qui commence par `sk_sandbox_` (la réelle commence par `sk_live_`). L'application refuse une clé du mauvais monde.
 2. Mettez `MOBILE_MONEY_ENABLED=1` dans `.env` puis redémarrez.
 3. Dans la page **Paiement en ligne** d'un restaurant d'essai : FedaPay, mode **Test**, collez la clé, cochez
-   « Proposer le paiement Mobile Money ». L'activation vérifie la clé auprès de FedaPay : si elle échoue, le message
-   le dit, et rien n'est activé.
+   « Proposer le paiement Mobile Money ». L'activation vérifie la clé auprès de FedaPay : si FedaPay la **refuse**
+   (401 ou 403), rien n'est activé. Si FedaPay répond autrement (par exemple 400), la clé est activée avec un
+   **avertissement** : ce n'est pas bloquant, le vrai test est le paiement de l'étape 5.
 4. Ajoutez l'adresse de notification affichée sur la page dans les réglages de notification de votre compte FedaPay.
 5. Passez **une commande en Mobile Money** depuis un téléphone, payez avec un numéro de test de FedaPay, et vérifiez :
    - le client est bien renvoyé sur sa page, et la commande passe en « Payée » **sans rien faire** ;

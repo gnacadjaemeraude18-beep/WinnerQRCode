@@ -1270,9 +1270,11 @@ class FakeProvider:
         return Status(reference=reference, state=t["state"], amount=t["amount"], currency=t["currency"])
 
     def check_key(self, secret):
-        from app.payments import PaymentError
+        from app.payments import KeyRefused, PaymentError
         if secret.startswith("bad"):
-            raise PaymentError("Clé refusée par le service de paiement")
+            raise KeyRefused("Clé refusée par le service de paiement")
+        if secret.startswith("odd"):
+            raise PaymentError("Le service de paiement a refusé la demande (400)")
 
     def reference_from_webhook(self, payload):
         return str(payload["id"]) if payload.get("id") else None
@@ -1757,3 +1759,58 @@ def test_the_fedapay_key_prefix_rule_is_read_correctly():
     from app.payments import FedaPay
     assert FedaPay.key_mode("sk_sandbox_abc") == "sandbox" and FedaPay.key_mode("sk_live_abc") == "live"
     assert FedaPay.key_mode("pk_live_abc") is None and FedaPay.key_mode("") is None
+
+
+def test_an_unexpected_answer_from_the_service_warns_but_a_refused_key_still_blocks(app, fake):
+    patron = login(app, "mama", "patron")
+    odd = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": "odd_key_0123456789ab", "enabled": True})
+    assert odd.status_code == 200 and odd.json()["enabled"] is True                                 # pas bloqué : le vrai test est un paiement
+    assert "n'a pas pu confirmer" in odd.json()["warning"] and "(400)" in odd.json()["warning"] and "paiement de test" in odd.json()["warning"]
+    assert "warning" not in patron.get("/api/payments/settings").json()
+    refused = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": "bad_key_0123456789ab", "enabled": True})
+    assert refused.status_code == 400 and "Activation refusée" in refused.json()["detail"]          # une clé refusée bloque toujours
+
+
+def test_a_payment_is_settled_even_when_the_service_does_not_state_the_currency(app, fake):
+    chef = login(app, "mama", "chef")
+    c, oid, ref = _pay_flow(app, fake)
+    fake.approve(ref, currency="")                                                                 # la réponse ne précise pas la devise
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "paid"}
+    assert len(chef.get("/api/kitchen").json()) == 1
+    c2, oid2, ref2 = _pay_flow(app, fake)
+    fake.approve(ref2, currency="EUR")                                                             # une devise DIFFÉRENTE reste refusée
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref2}).json() == {"status": "paid_orphan"}
+    c3, oid3, ref3 = _pay_flow(app, fake)
+    fake.approve(ref3, currency="", amount=1)                                                      # et le montant doit toujours correspondre
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref3}).json() == {"status": "paid_orphan"}
+
+
+def test_the_status_the_service_really_sent_is_written_to_the_logs_when_a_payment_stays_pending(app, fake, caplog):
+    import logging
+    c, oid, ref = _pay_flow(app, fake)
+    with caplog.at_level(logging.INFO, logger="winnerqr.security"):
+        web(app).post("/api/payments/webhook/mama", json={"id": ref})
+    assert "pas encore payé" in caplog.text                                                        # le diagnostic existe pour comprendre un blocage
+
+
+def test_fedapay_key_check_tries_both_list_addresses_and_only_a_401_403_is_final():
+    import httpx
+    from app.payments import KeyRefused, PaymentError
+    calls = []
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(400 if request.url.path.endswith("/transactions") else 200, json={})
+    _feda(handler).check_key("k")                                                                   # la 1re adresse dit 400, la 2e accepte : clé valide
+    assert calls == ["/v1/transactions", "/v1/transactions/search"]
+    with pytest.raises(PaymentError, match=r"\(400\)") as e:
+        _feda(lambda r: httpx.Response(400, json={})).check_key("k")                                # rien de concluant : message clair, sans « clé refusée »
+    assert not isinstance(e.value, KeyRefused)
+    seen = []
+    def refuse(request):
+        seen.append(request.url.path)
+        return httpx.Response(401, json={})
+    with pytest.raises(KeyRefused):
+        _feda(refuse).check_key("k")
+    assert seen == ["/v1/transactions"]                                                             # un refus est définitif : on ne cherche pas plus loin
+    st = _feda(lambda r: httpx.Response(200, json={"v1/transaction": {"id": 1, "status": "approved", "amount": 100}})).fetch_status("k", "1")
+    assert st.currency == "" and st.state == "paid" and st.detail == "approved"                      # devise absente : lue comme « non précisée »

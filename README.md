@@ -55,7 +55,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt            # pour lancer aussi les tests : pip install -r requirements-dev.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 117 tests
+pytest                                           # 121 tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -86,7 +86,7 @@ pytest                                           # 117 tests
 
 ## État du projet
 
-**Fait et testé (117 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé (121 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
 - [ ] **Valider FedaPay en sandbox** (guide : `docs/deploiement.md`, section 9). Le code est prêt, mais n'a jamais parlé au vrai service.
@@ -118,7 +118,7 @@ tools/
   make_secrets_key.py    génère la clé de chiffrement
   rotate_secrets_key.py  change la clé de chiffrement
 tests/
-  test_flow.py      117 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
+  test_flow.py      121 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
 docs/
   architecture.md   documentation technique
   securite.md       menaces et protections

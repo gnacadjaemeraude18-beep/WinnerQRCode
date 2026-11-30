@@ -14,7 +14,11 @@ CURRENCY = "XOF"   # franc CFA : seule devise acceptée
 
 
 class PaymentError(Exception):
-    """Le service de paiement n'a pas répondu comme prévu (réseau, clé refusée, réponse inattendue)."""
+    """Le service de paiement n'a pas répondu comme prévu (réseau, réponse inattendue)."""
+
+
+class KeyRefused(PaymentError):
+    """Le service dit clairement que la clé n'est pas acceptée (401 ou 403). Seul cas qui bloque une activation."""
 
 
 @dataclass
@@ -28,7 +32,8 @@ class Status:
     reference: str
     state: str              # "paid" | "failed" | "pending"
     amount: int
-    currency: str
+    currency: str           # vide si le service ne la précise pas
+    detail: str = ""        # statut brut renvoyé par le service, pour comprendre un paiement qui reste « en attente »
 
 
 class Provider(Protocol):
@@ -62,7 +67,7 @@ class FedaPay:
         except httpx.HTTPError:
             raise PaymentError("Le service de paiement ne répond pas")
         if r.status_code in (401, 403):
-            raise PaymentError("Clé refusée par le service de paiement")
+            raise KeyRefused("Clé refusée par le service de paiement")
         if r.status_code >= 400:
             raise PaymentError(f"Le service de paiement a refusé la demande ({r.status_code})")
         try:
@@ -105,10 +110,22 @@ class FedaPay:
         except (TypeError, ValueError):
             amount = -1
         state = "paid" if status in self.PAID else "failed" if status in self.FAILED else "pending"
-        return Status(reference=str(tx.get("id", reference)), state=state, amount=amount, currency=str(iso).upper())
+        return Status(reference=str(tx.get("id", reference)), state=state, amount=amount,
+                      currency=str(iso).upper(), detail=status or "(aucun statut dans la réponse)")
 
     def check_key(self, secret):
-        self._call("GET", "/transactions?per_page=1", secret)
+        """Une clé acceptée obtient une réponse 2xx sur une simple lecture. On essaie les deux adresses de liste
+        possibles : « refusée » (401/403) est définitif ; toute autre réponse est « inconclusive », pas une preuve."""
+        last = None
+        for path in ("/transactions", "/transactions/search"):
+            try:
+                self._call("GET", path, secret)
+                return
+            except KeyRefused:
+                raise
+            except PaymentError as e:
+                last = e
+        raise last
 
     def reference_from_webhook(self, payload):
         for part in (payload.get("entity"), payload.get("data"), payload):
