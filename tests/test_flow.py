@@ -287,7 +287,7 @@ def test_suspending_a_restaurant_cuts_staff_and_clients_only_there(app):
 
 def test_pages_are_served(app):
     c = web(app)
-    for page in ("cuisine", "caisse", "patron", "comptes", "menu", "cartes"):
+    for page in ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique"):
         assert c.get(f"/r/mama/{page}").status_code == 200, page
     assert c.get("/r/mama/inconnue").status_code == 404
     assert c.get("/admin").status_code == 200
@@ -305,3 +305,90 @@ def test_many_simultaneous_requests_do_not_crash(app):
     with ThreadPoolExecutor(16) as pool:
         codes = list(pool.map(hit, [7] * 20 + list(range(8, 38))))
     assert set(codes) == {200}
+
+
+# --- Historique -----------------------------------------------------------------
+
+@pytest.fixture
+def history_db(app, tmp_path):
+    """Commandes payées à des dates fixes (UTC). Le Bénin est en UTC+1 : 23h30 UTC = 00h30 le lendemain."""
+    conn = connect(str(tmp_path / "t.db"))
+    awa = conn.execute("SELECT id FROM users WHERE restaurant_id=1 AND name='awa'").fetchone()[0]
+    rows = [  # restaurant, total, méthode, caissier, paid_at (UTC)
+        (1, 7000, "cash", awa, "2026-03-10 12:00:00"),
+        (1, 3500, "mobile_money", None, "2026-03-10 13:00:00"),
+        (1, 4000, "cash", awa, "2026-03-10 23:30:00"),      # = 11 mars 00h30 au Bénin
+        (1, 1500, "mobile_money", None, "2026-03-11 09:00:00"),
+        (2, 99999, "cash", None, "2026-03-10 12:00:00"),    # autre restaurant : ne doit jamais apparaître
+    ]
+    for rid, total, method, cashier, paid_at in rows:
+        cur = conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total, status, payment_method, cash_by, paid_at) "
+                           "VALUES (?,7,'d',?,'servie',?,?,?)", (rid, total, method, cashier, paid_at))
+        conn.execute("INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,1,'Poulet braisé',?,1)", (cur.lastrowid, total))
+    conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total) VALUES (1,7,'d',500)")  # jamais payée
+    conn.commit()
+    return app
+
+
+def test_history_groups_by_local_day_and_ignores_unpaid_and_other_restaurants(history_db):
+    patron = login(history_db, "mama", "patron")
+    h = patron.get("/api/history", params={"start": "2026-03-01", "end": "2026-03-31"}).json()
+    assert [d["day"] for d in h["days"]] == ["2026-03-11", "2026-03-10"]      # du plus récent au plus ancien
+    d10 = h["days"][1]
+    assert (d10["orders"], d10["revenue"], d10["cash"], d10["mobile_money"]) == (2, 10500, 7000, 3500)
+    d11 = h["days"][0]
+    assert (d11["orders"], d11["revenue"]) == (2, 5500)                       # 23h30 UTC compté le 11 (heure du Bénin)
+    assert h["totals"] == {"orders": 4, "revenue": 16000, "cash": 11000, "mobile_money": 5000}  # 99 999 F et 500 F absents
+    assert d11["cash_by_cashier"] == [{"name": "awa", "orders": 1, "total": 4000}]
+    assert h["top_items"][0]["name"] == "Poulet braisé"
+
+
+def test_history_orders_detail_and_isolation(history_db):
+    patron, bobo = login(history_db, "mama", "patron"), login(history_db, "bobo", "patron")
+    day = patron.get("/api/history/orders", params={"day": "2026-03-10"}).json()
+    assert [o["total"] for o in day] == [7000, 3500] and day[0]["cashier"] == "awa" and day[0]["lines"][0]["qty"] == 1
+    assert [o["total"] for o in bobo.get("/api/history/orders", params={"day": "2026-03-10"}).json()] == [99999]
+    assert bobo.get("/api/history", params={"start": "2026-03-01", "end": "2026-03-31"}).json()["totals"]["revenue"] == 99999
+
+
+def test_history_validation_and_roles(history_db):
+    patron, awa = login(history_db, "mama", "patron"), login(history_db, "mama", "awa")
+    assert patron.get("/api/history", params={"start": "pas-une-date", "end": "2026-03-31"}).status_code == 400
+    assert patron.get("/api/history", params={"start": "2026-03-31", "end": "2026-03-01"}).status_code == 400
+    assert patron.get("/api/history", params={"start": "2025-01-01", "end": "2026-03-31"}).status_code == 400  # > 92 jours
+    assert patron.get("/api/history/orders", params={"day": "31/03/2026"}).status_code == 400
+    assert awa.get("/api/history", params={"start": "2026-03-01", "end": "2026-03-31"}).status_code == 403
+    assert web(history_db).get("/api/history/orders", params={"day": "2026-03-10"}).status_code == 401
+
+
+def test_a_refused_write_does_not_block_other_requests(app):
+    """Un doublon (409) ne doit pas laisser de transaction ouverte qui bloque les autres écritures."""
+    from concurrent.futures import ThreadPoolExecutor
+    root, patron = login(app, None, "root"), login(app, "mama", "patron")
+    dup = {"name": "Chez Mama", "slug": "mama", "patron_name": "x1", "patron_password": PW}
+    for _ in range(12):
+        assert root.post("/api/admin/restaurants", json=dup).status_code == 409
+        assert patron.post("/api/users", json={"name": "awa", "role": "caissier", "password": PW}).status_code == 409
+
+    def go(_):
+        return web(app).post("/api/login", json={"restaurant": "mama", "name": "awa", "password": PW}).status_code
+
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(go, range(24))) == {200}
+    # un restaurant créé à moitié ne doit pas rester : le doublon n'a rien laissé derrière lui
+    assert len(root.get("/api/admin/restaurants").json()) == 2
+
+
+def test_two_cashiers_cannot_both_cash_the_same_order(app):
+    """Le client va à n'importe quelle caisse : si deux caissiers valident la même commande,
+    le second est refusé et sait qui l'a déjà encaissée."""
+    awa, patron = login(app, "bobo", "awa"), login(app, "bobo", "patron")
+    koffi = login(app, "bobo", "koffi")
+    oid = order(web(app), "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})  # plats de bobo : 5 à 8
+    assert len(awa.get("/api/cashier/pending").json()) == len(koffi.get("/api/cashier/pending").json()) == 1  # même liste
+    assert koffi.post(f"/api/cashier/{oid}/cash").status_code == 200
+    r = awa.post(f"/api/cashier/{oid}/cash")
+    assert r.status_code == 400 and r.json()["detail"] == "Déjà encaissée par koffi"
+    assert awa.get("/api/cashier/pending").json() == []                 # disparue des deux listes
+    d = patron.get("/api/dashboard").json()
+    assert d["by_method"]["cash"] == 3500 and d["cash_by_cashier"] == [{"name": "koffi", "orders": 1, "total": 3500}]  # encaissée une seule fois

@@ -1,3 +1,4 @@
+let note = "";
 async function cash(id, btn) {
   if (!btn.dataset.armed) {  // deux clics pour éviter une validation par erreur
     btn.dataset.armed = "1"; btn.textContent = "Confirmer l'encaissement ?"; btn.className = "confirm";
@@ -5,7 +6,8 @@ async function cash(id, btn) {
     return;
   }
   btn.disabled = true;
-  try { await api(`/api/cashier/${id}/cash`, { method: "POST" }); await load(); } catch (e) { btn.disabled = false; }
+  try { await api(`/api/cashier/${id}/cash`, { method: "POST" }); note = ""; await load(); }
+  catch (e) { note = e.message; await load().catch(() => {}); }  // ex. « Déjà encaissée par Koffi » : la liste se met à jour
 }
 
 async function load() {
@@ -14,6 +16,7 @@ async function load() {
   if (document.querySelector("[data-armed]")) return;  // ne pas écraser une confirmation en cours
   document.getElementById("info").textContent = `${orders.length} en attente`;
   main.replaceChildren();
+  if (note) { const n = el("div", "card", note); n.style.cssText = "border-color:var(--wait);margin-bottom:16px"; main.append(n); }
   if (!orders.length) { main.append(el("div", "empty", "Aucune commande en attente de paiement")); return; }
   const grid = el("div", "grid");
   for (const o of orders) {

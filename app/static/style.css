@@ -34,3 +34,4 @@ button:disabled { opacity:.4; cursor:not-allowed; }
 .qrcard { background:#fff; color:#111; border-radius:8px; padding:12px; text-align:center; break-inside:avoid; }
 .qrcard img { width:100%; display:block; }
 @media print { body { background:#fff; } header, .noprint { display:none !important; } main { padding:0; } .qrcard { border:1px solid #999; } }
+#detail { margin-bottom:16px; }

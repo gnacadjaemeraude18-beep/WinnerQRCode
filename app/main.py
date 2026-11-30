@@ -13,6 +13,8 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 import qrcode
@@ -27,7 +29,7 @@ from .db import DEMO_MENU, connect, init_db
 STATIC = Path(__file__).parent / "static"
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
-PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes")
+PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique")
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
 
@@ -84,10 +86,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.getenv("DB_PATH", "winnerqr.db")
     pay_secret = os.getenv("PAYMENT_SECRET", "dev-payment-secret")
     dev_mode = os.getenv("ENV", "dev") == "dev"
+    # « Le jour » se compte en heure locale (Bénin = UTC+1). Les dates sont stockées en UTC.
+    tz = int(os.getenv("TZ_OFFSET_HOURS", "1"))
+    local_day = f"date(paid_at, '{tz:+d} hours')"
+    local_day_o = f"date(o.paid_at, '{tz:+d} hours')"
+    today = f"date('now', '{tz:+d} hours')"
 
     conn = connect(db_path)
     init_db(conn)
     app = FastAPI(title="WinnerQRCode")
+
+    @contextmanager
+    def tx():
+        """Valide l'écriture, ou l'annule si elle échoue. Sans cela, une écriture refusée
+        (doublon, par exemple) laisse sa transaction ouverte et bloque les autres requêtes."""
+        try:
+            yield
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     # --- Authentification du personnel -------------------------------------
     failures: dict[tuple, tuple[int, float]] = {}  # (restaurant, nom) -> (échecs, bloqué jusqu'à)
@@ -179,12 +197,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(STAFF_ROLES)})")
         salt, digest = hash_password(body.password)
         try:
-            cur = conn.execute(
-                "INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,?,?,?)",
-                (actor["restaurant_id"], body.name, body.role, salt, digest))
+            with tx():
+                cur = conn.execute(
+                    "INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,?,?,?)",
+                    (actor["restaurant_id"], body.name, body.role, salt, digest))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Ce nom existe déjà")
-        conn.commit()
         return {"id": cur.lastrowid, "name": body.name, "role": body.role}
 
     @app.get("/api/users")
@@ -266,8 +284,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/cards")
     def new_cards(body: CardsIn, actor: sqlite3.Row = Depends(require())):
-        nums = add_cards(actor["restaurant_id"], body.count)
-        conn.commit()
+        with tx():
+            nums = add_cards(actor["restaurant_id"], body.count)
         return nums
 
     @app.get("/api/cards/{number}/qr.png")
@@ -387,6 +405,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def pay_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
         """Le caissier a encaissé les espèces : la commande part en cuisine. On garde son nom."""
         if not mark_paid(order_id, "cash", user["id"], user["restaurant_id"]):
+            # Deux caissiers ont pu cliquer en même temps : on dit qui l'a déjà encaissée.
+            prev = conn.execute(
+                "SELECT o.payment_method, u.name FROM orders o LEFT JOIN users u ON u.id = o.cash_by "
+                "WHERE o.id = ? AND o.restaurant_id = ? AND o.status != 'en_attente_paiement'",
+                (order_id, user["restaurant_id"])).fetchone()
+            if prev and prev["name"]:
+                raise HTTPException(400, f"Déjà encaissée par {prev['name']}")
             raise HTTPException(400, "Commande introuvable ou déjà payée")
         return {"order_id": order_id, "status": "payee"}
 
@@ -418,9 +443,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Tableau de bord du patron -----------------------------------------
     @app.get("/api/dashboard")
     def dashboard(user: sqlite3.Row = Depends(require())):
-        """Chiffres du jour (UTC) de CE restaurant : uniquement les commandes payées."""
+        """Chiffres du jour (heure locale) de CE restaurant : uniquement les commandes payées."""
         rid = user["restaurant_id"]
-        paid = "restaurant_id = ? AND status != 'en_attente_paiement' AND date(paid_at) = date('now')"
+        paid = f"restaurant_id = ? AND status != 'en_attente_paiement' AND {local_day} = {today}"
         tot = conn.execute(f"SELECT COALESCE(SUM(total),0) AS revenue, COUNT(*) AS orders "
                            f"FROM orders WHERE {paid}", (rid,)).fetchone()
         methods = conn.execute(f"SELECT payment_method, SUM(total) AS t FROM orders WHERE {paid} "
@@ -429,34 +454,92 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "SELECT i.name, SUM(i.qty) AS qty, SUM(i.qty * i.price) AS amount "
             "FROM order_items i JOIN orders o ON o.id = i.order_id "
             "WHERE o.restaurant_id = ? AND o.status != 'en_attente_paiement' "
-            "AND date(o.paid_at) = date('now') GROUP BY i.name ORDER BY qty DESC LIMIT 5", (rid,)).fetchall()
+            f"AND {local_day_o} = {today} GROUP BY i.name ORDER BY qty DESC LIMIT 5", (rid,)).fetchall()
         pending = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? "
                                "AND status='en_attente_paiement'", (rid,)).fetchone()[0]
         cashiers = conn.execute(
             "SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS total FROM orders o "
             "JOIN users u ON u.id = o.cash_by WHERE o.restaurant_id = ? AND o.payment_method='cash' "
-            "AND date(o.paid_at) = date('now') GROUP BY u.name ORDER BY u.name", (rid,)).fetchall()
+            f"AND {local_day_o} = {today} GROUP BY u.name ORDER BY u.name", (rid,)).fetchall()
         return {"revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
                 "cash_by_cashier": [dict(r) for r in cashiers],
                 "by_method": {m["payment_method"]: m["t"] for m in methods},
                 "top_items": [dict(r) for r in top]}
 
+    # --- Historique (patron) ---------------------------------------------------
+    def parse_day(text: str) -> date:
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            raise HTTPException(400, "Date invalide (format AAAA-MM-JJ)")
+
+    PAID = "restaurant_id = ? AND status != 'en_attente_paiement'"
+
+    @app.get("/api/history")
+    def history(start: str, end: str, user: sqlite3.Row = Depends(require())):
+        """Résumé jour par jour (jours avec ventes, du plus récent au plus ancien), sur 92 jours max."""
+        d1, d2 = parse_day(start), parse_day(end)
+        if d2 < d1 or (d2 - d1).days > 92:
+            raise HTTPException(400, "Période invalide (92 jours maximum)")
+        rid, a, b = user["restaurant_id"], d1.isoformat(), d2.isoformat()
+        days = conn.execute(
+            f"SELECT {local_day} AS day, COUNT(*) AS orders, SUM(total) AS revenue, "
+            "SUM(CASE WHEN payment_method='cash' THEN total ELSE 0 END) AS cash, "
+            "SUM(CASE WHEN payment_method='mobile_money' THEN total ELSE 0 END) AS mobile_money "
+            f"FROM orders WHERE {PAID} AND {local_day} BETWEEN ? AND ? "
+            "GROUP BY day ORDER BY day DESC", (rid, a, b)).fetchall()
+        cashiers = conn.execute(
+            f"SELECT {local_day_o} AS day, u.name, COUNT(*) AS orders, SUM(o.total) AS total "
+            "FROM orders o JOIN users u ON u.id = o.cash_by "
+            f"WHERE o.restaurant_id = ? AND o.payment_method='cash' AND {local_day_o} BETWEEN ? AND ? "
+            "GROUP BY day, u.name ORDER BY u.name", (rid, a, b)).fetchall()
+        top = conn.execute(
+            "SELECT i.name, SUM(i.qty) AS qty, SUM(i.qty * i.price) AS amount "
+            "FROM order_items i JOIN orders o ON o.id = i.order_id "
+            f"WHERE o.restaurant_id = ? AND o.status != 'en_attente_paiement' AND {local_day_o} BETWEEN ? AND ? "
+            "GROUP BY i.name ORDER BY qty DESC LIMIT 5", (rid, a, b)).fetchall()
+        out = []
+        for d in days:
+            out.append({**dict(d), "cash_by_cashier": [
+                {"name": c["name"], "orders": c["orders"], "total": c["total"]}
+                for c in cashiers if c["day"] == d["day"]]})
+        return {"days": out, "top_items": [dict(r) for r in top],
+                "totals": {"orders": sum(d["orders"] for d in days),
+                           "revenue": sum(d["revenue"] for d in days),
+                           "cash": sum(d["cash"] for d in days),
+                           "mobile_money": sum(d["mobile_money"] for d in days)}}
+
+    @app.get("/api/history/orders")
+    def history_orders(day: str, user: sqlite3.Row = Depends(require())):
+        """Détail des commandes payées un jour donné (heure locale)."""
+        d = parse_day(day).isoformat()
+        rows = conn.execute(
+            "SELECT o.id, o.card_number, o.total, o.status, o.payment_method, o.paid_at, u.name AS cashier "
+            "FROM orders o LEFT JOIN users u ON u.id = o.cash_by "
+            f"WHERE o.restaurant_id = ? AND o.status != 'en_attente_paiement' AND {local_day_o} = ? "
+            "ORDER BY o.paid_at", (user["restaurant_id"], d)).fetchall()
+        out = []
+        for r in rows:
+            lines = conn.execute("SELECT name, qty FROM order_items WHERE order_id = ?", (r["id"],)).fetchall()
+            out.append({**dict(r), "lines": [dict(x) for x in lines]})
+        return out
+
     # --- Plateforme (administrateur : toi) ---------------------------------
     @app.post("/api/admin/restaurants")
     def create_restaurant(body: RestaurantIn, _: sqlite3.Row = Depends(require_admin)):
+        salt, digest = hash_password(body.patron_password)
         try:
-            cur = conn.execute("INSERT INTO restaurants(slug, name) VALUES (?, ?)", (body.slug, body.name))
+            with tx():  # tout ou rien : restaurant, patron, cartes et menu d'exemple
+                cur = conn.execute("INSERT INTO restaurants(slug, name) VALUES (?, ?)", (body.slug, body.name))
+                rid = cur.lastrowid
+                conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
+                             (rid, body.patron_name, salt, digest))
+                add_cards(rid, body.cards)
+                if body.demo_menu:
+                    conn.executemany("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
+                                     [(rid, n, p) for n, p in DEMO_MENU])
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Cette adresse (slug) est déjà prise")
-        rid = cur.lastrowid
-        salt, digest = hash_password(body.patron_password)
-        conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
-                     (rid, body.patron_name, salt, digest))
-        add_cards(rid, body.cards)
-        if body.demo_menu:
-            conn.executemany("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
-                             [(rid, n, p) for n, p in DEMO_MENU])
-        conn.commit()
         return {"id": rid, "slug": body.slug, "url": f"/r/{body.slug}/patron"}
 
     @app.get("/api/admin/restaurants")
