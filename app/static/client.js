@@ -6,7 +6,7 @@ const fcfa = (n) => n.toLocaleString("fr-FR") + " F";
 const hour = (utc) => new Date(utc.replace(" ", "T") + "Z").toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 
-let session = null, menu = [], orders = [];
+let session = null, groups = [], menu = [], orders = [];
 let view = "menu", cart = {}, payChoice = "cash", note = null;
 const codes = {}, errors = {}, armed = {};   // code tapé, erreur et « annuler ? » en cours, par commande
 const STEPS = [["payee", "Payée"], ["en_preparation", "En préparation"], ["prete", "Prête"], ["servie", "Servie"]];
@@ -29,22 +29,51 @@ const active = () => orders.filter((o) => o.status !== "servie");
 function setCart(id, delta) { cart[id] = Math.max(0, Math.min(20, (cart[id] || 0) + delta)); if (!cart[id]) delete cart[id]; note = null; render(); }
 
 // ---------- écrans ----------
-function menuView() {
-  const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:10px";
-  box.append(el("h2", "", "Menu"));
-  if (!menu.length) box.append(el("p", "muted", "Le menu n'est pas encore disponible. Demandez de l'aide au personnel."));
-  for (const d of menu) {
+function dishRow(d) {
     const row = el("div", "dish");
-    row.append(el("div", "name", d.name), el("div", "price", fcfa(d.price)));
+    if (d.photo) { const p = el("img", "pic"); p.src = d.photo; p.alt = ""; p.loading = "lazy"; row.append(p); }
+    const info = el("div", "info"); info.append(el("div", "name", d.name));
+    if (d.description) info.append(el("div", "desc", d.description));
+    info.append(el("div", "price", fcfa(d.price))); row.append(info);
     const st = el("div", "stepper");
     const minus = el("button", "ghost", "−"); minus.type = "button"; minus.setAttribute("aria-label", `Retirer ${d.name}`);
     minus.disabled = !cart[d.id]; minus.onclick = () => setCart(d.id, -1);
     const plus = el("button", "", "+"); plus.type = "button"; plus.setAttribute("aria-label", `Ajouter ${d.name}`); plus.onclick = () => setCart(d.id, 1);
     st.append(minus, el("span", "qty", String(cart[d.id] || 0)), plus);
-    row.append(st); box.append(row);
-  }
+    row.append(st); return row;
+}
+
+function menuView() {
+  const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:18px";
+  if (!menu.length) box.append(el("p", "muted", "Le menu n'est pas encore disponible. Demandez de l'aide au personnel."));
+  groups.forEach((g, i) => {
+    const sec = el("section", "group"); sec.id = `cat-${i}`;
+    sec.append(el("h2", "", g.name || "Menu"));
+    for (const d of g.items) sec.append(dishRow(d));
+    box.append(sec);
+  });
   return box;
 }
+
+// Barre des catégories (dans l'en-tête) : un appui fait défiler jusqu'à la section.
+function renderCats() {
+  const bar = $("cats");
+  if (view !== "menu" || groups.length < 2) { bar.hidden = true; return; }
+  bar.hidden = false; bar.replaceChildren();
+  groups.forEach((g, i) => {
+    const b = el("button", "", g.name || "Menu"); b.type = "button"; b.dataset.i = i; b.setAttribute("aria-current", i === activeCat ? "true" : "false");
+    b.onclick = () => { activeCat = i; document.getElementById(`cat-${i}`).scrollIntoView({ behavior: "smooth", block: "start" }); renderCats(); };
+    bar.append(b);
+  });
+}
+let activeCat = 0;
+function trackCats() {   // met en avant la catégorie qu'on est en train de lire
+  if (view !== "menu" || groups.length < 2) return;
+  let cur = 0;
+  groups.forEach((_, i) => { const e = document.getElementById(`cat-${i}`); if (e && e.getBoundingClientRect().top < 160) cur = i; });
+  if (cur !== activeCat) { activeCat = cur; renderCats(); const b = $("cats").children[cur]; if (b && b.scrollIntoView) b.scrollIntoView({ inline: "center", block: "nearest" }); }
+}
+window.addEventListener("scroll", trackCats, { passive: true });
 
 function payView() {
   const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:14px";
@@ -115,7 +144,9 @@ function statusBlock(o) {
   }
   s.classList.add("go");
   const text = { payee: ["Payée", "Votre commande est envoyée en cuisine."], en_preparation: ["En préparation", "La cuisine prépare votre commande."],
-    prete: ["Prête !", `On vous l'apporte à votre table (carte n°${o.card_number}).`], servie: ["Servie", "Bon appétit !"] }[o.status];
+    prete: ["Prête !", session.service_mode === "comptoir"
+      ? `Venez la récupérer au comptoir avec votre carte n°${o.card_number}.`
+      : `On vous l'apporte à votre table (carte n°${o.card_number}).`], servie: ["Servie", "Bon appétit !"] }[o.status];
   s.append(el("b", "", text[0]), el("span", "", text[1]));
   return s;
 }
@@ -170,6 +201,7 @@ function ordersView() {
 function render() {
   const main = $("main");
   main.replaceChildren(view === "menu" ? menuView() : view === "pay" ? payView() : ordersView());
+  renderCats();
   $("tab-menu").setAttribute("aria-current", view === "orders" ? "false" : "page");
   $("tab-orders").setAttribute("aria-current", view === "orders" ? "page" : "false");
   const n = active().length; $("badge").hidden = !n; $("badge").textContent = n;
@@ -196,13 +228,24 @@ async function refreshOrders(force) {
   render();
 }
 
+// Les couleurs du restaurant : le serveur a déjà vérifié les contrastes, clair et sombre.
+function applyTheme(t) {
+  const vars = (k) => `--accent:${k.accent};--accent-fg:${k.accent_fg};--accent-soft:${k.accent_soft};`;
+  const st = document.createElement("style");
+  st.textContent = `:root{${vars(t.light)}}@media (prefers-color-scheme: dark){:root{${vars(t.dark)}}}`;
+  document.head.append(st);
+  $("themecolor").content = t.light.accent;
+}
+
 function fatal(text) { $("main").replaceChildren(el("p", "center", text)); }
 
 (async function start() {
   try { session = await call("/api/client/session"); }
   catch (e) { fatal("Scannez de nouveau le QR code de votre carte pour commander."); return; }
   $("restaurant").textContent = session.restaurant; $("card").textContent = `Carte ${session.card}`; document.title = session.restaurant;
-  try { [menu, orders] = await Promise.all([call("/api/menu"), call("/api/my-orders")]); }
+  applyTheme(session.theme);
+  if (session.logo) { const l = $("logo"); l.src = session.logo; l.hidden = false; }
+  try { const [m, o] = await Promise.all([call("/api/client/menu"), call("/api/my-orders")]); groups = m.categories; orders = o; menu = groups.flatMap((g) => g.items); }
   catch (e) { fatal(e.message); return; }
   lastSeen = JSON.stringify(orders); $("nav").hidden = false;
   $("tab-menu").onclick = () => { view = "menu"; note = null; render(); };

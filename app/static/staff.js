@@ -44,6 +44,11 @@ async function init() {  // vérifie la connexion, affiche le nom et le bouton d
   let me;
   try { me = await api("/api/me"); } catch (e) { return null; }
   document.querySelectorAll("a[data-page]").forEach((a) => { a.href = BASE + a.dataset.page; });
+  if (me.restaurant && me.restaurant.logo) {   // le logo du restaurant à côté du titre
+    const h = document.querySelector("header h1"), img = el("img");
+    img.src = me.restaurant.logo; img.alt = ""; img.style.cssText = "height:28px;width:28px;object-fit:contain;border-radius:6px;vertical-align:middle;margin-right:10px;background:#fff";
+    if (h) h.prepend(img);
+  }
   const who = document.getElementById("who");
   who.textContent = `${me.name} (${me.role}${me.restaurant ? ", " + me.restaurant.name : ""}) `;
   const out = el("button", "link", "Déconnexion");

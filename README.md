@@ -12,6 +12,7 @@ Chaque restaurant est un espace isolé : son menu, ses cartes QR, son équipe, s
 3. **Pas de paiement, pas de cuisine.** Une commande reste invisible en cuisine tant qu'elle n'est pas payée.
 4. **Espèces : un code d'encaissement.** Le caissier prend l'argent et appuie sur « Encaisser » ; un code de 4 caractères s'affiche, qu'il donne au client. Le client le tape sur son téléphone : c'est cette saisie qui envoie la commande en cuisine, et c'est à ce moment seulement que l'encaissement est crédité au caissier.
 5. **Plusieurs restaurants, plusieurs caissiers.** Les données de chaque restaurant sont isolées (des tests le vérifient). Chaque caissier a son compte, et chaque encaissement porte son nom.
+6. **Chaque restaurant a son image, sans effort.** Le patron ajoute son **logo** : la **couleur de l'écran du client en est déduite automatiquement** (modifiable en un clic). Les contrastes, les boutons et le thème sombre s'ajustent tout seuls pour rester lisibles, quelle que soit la couleur. Le menu a des **catégories, des photos et des descriptions**, et un **mode de service** (à table ou au comptoir) adapte les messages au restaurant ou au fast food.
 
 ## Parcours d'une commande en espèces
 
@@ -41,10 +42,10 @@ Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` 
 | Compte | Page | Rôle |
 |---|---|---|
 | **Administrateur** (la plateforme) | `/admin` | Crée, suspend et réactive des restaurants. N'a **pas** accès à leurs données. |
-| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, `menu`, `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
+| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, **`restaurant`** (logo, nom, couleur, mode de service, aperçu de l'écran client), `menu` (catégories, descriptions, photos), `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
 | **Caissier** (plusieurs possibles) | `/r/<restaurant>/caisse` | Voit **seulement** les clients qui paient en espèces. Encaisse, donne le code, peut annuler un clic par erreur (lui ou le patron) tant que le client n'a pas tapé son code. |
 | **Cuisine** | `/r/<restaurant>/cuisine` | Voit les commandes payées, les fait avancer : commencer, prête, servie. |
-| **Client** (sans compte) | `/c/<jeton>` (le QR de sa carte) | Voit le menu, commande, choisit son paiement, tape son code, suit sa commande. Rien à installer, aucun compte. |
+| **Client** (sans compte) | `/c/<jeton>` (le QR de sa carte) | Voit le menu aux couleurs du restaurant (logo, catégories, photos), commande, choisit son paiement, tape son code, suit sa commande. Rien à installer, aucun compte. |
 
 Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus recevoir de commandes, sans toucher aux autres.
 
@@ -54,7 +55,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 52 tests
+pytest                                           # 65 tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -83,7 +84,7 @@ pytest                                           # 52 tests
 
 ## État du projet
 
-**Fait et testé (52 tests)** : écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé (65 tests)** : identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
 - [ ] Paiement Mobile Money réel via un agrégateur (au Bénin : MTN, Moov, Celtiis), avec un compte marchand et un secret de webhook **par restaurant**. Pour l'instant, le paiement est simulé en mode `dev`.
@@ -102,11 +103,13 @@ app/
   main.py        API, règles métier, isolation par restaurant
   db.py          schéma SQLite (une connexion par thread)
   auth.py        mots de passe et jetons de session
+  images.py      logos et photos : relus, redimensionnés, ré-encodés ; couleur du logo
+  theme.py       thème clair et sombre déduit d'une couleur, contrastes garantis
   static/        écran du client et pages du personnel (HTML + JavaScript, sans dépendance)
 tools/
   create_admin.py   crée le compte administrateur de la plateforme
 tests/
-  test_flow.py      52 tests : parcours, rôles, isolation, concurrence, côté client
+  test_flow.py      65 tests : parcours, rôles, isolation, concurrence, côté client, images, thème
 docs/
   architecture.md   documentation technique
 ```

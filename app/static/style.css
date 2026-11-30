@@ -36,3 +36,10 @@ button:disabled { opacity:.4; cursor:not-allowed; }
 @media print { body { background:#fff; } header, .noprint { display:none !important; } main { padding:0; } .qrcard { border:1px solid #999; } }
 #detail { margin-bottom:16px; }
 .bigcode { font:700 2.6rem/1.1 ui-monospace,"SF Mono",Menlo,Consolas,monospace; letter-spacing:.15em; color:var(--ok); text-align:center; padding:8px 0; }
+textarea.field { resize: vertical; font-family: inherit; }
+.thumb { width: 72px; height: 72px; border-radius: 12px; object-fit: cover; background: var(--line); display: grid; place-items: center; color: var(--muted); font-size: .8rem; text-align: center; overflow: hidden; flex: none; }
+.item { display: grid; grid-template-columns: auto 1fr; gap: 12px 16px; }
+@media (max-width: 560px) { .item { grid-template-columns: 1fr; } }
+.fields { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
+.fields .wide { grid-column: 1 / -1; }
+.chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

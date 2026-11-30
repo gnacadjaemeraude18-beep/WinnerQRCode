@@ -30,11 +30,12 @@ Des tests essaient de franchir la frontière : encaisser, avancer, lire, modifie
 
 | Table | Contenu |
 |---|---|
-| `restaurants` | adresse (`slug`), nom, actif ou suspendu |
+| `restaurants` | adresse (`slug`), nom, actif ou suspendu, **identité** : logo (PNG nettoyé), couleur du logo, couleur choisie (vide = automatique), mode de service (`table` ou `comptoir`) |
 | `users` | compte (`admin`, `patron`, `caissier`, `cuisine`), mot de passe haché, rattaché à un restaurant (sauf `admin`) |
 | `sessions` | jetons de session (seule l'empreinte est stockée) |
 | `cards` | numéro et jeton secret du QR, par restaurant. Aucun état. |
-| `menu_items` | plats : nom, prix entier en FCFA, disponible ou non |
+| `categories` | catégories de plats, avec leur ordre, par restaurant |
+| `menu_items` | plats : nom, prix entier en FCFA, disponible ou non, description, catégorie, photo (JPEG nettoyé) |
 | `orders` | commande : carte, téléphone, total, statut, moyen de paiement choisi, caissier qui a pris les espèces, code et essais |
 | `order_items` | lignes d'une commande (nom et prix copiés au moment de la commande) |
 
@@ -68,6 +69,18 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 `cash_received` passe à vrai quand le caissier a pris les espèces : c'est le signal pour afficher la zone de saisie du code. L'écran du client (`app/static/client.*`) interroge `/api/my-orders` toutes les 3 secondes.
 
 **Protections côté client** : 3 commandes non payées au plus par téléphone, 10 commandes par 10 minutes au plus, cookies `HttpOnly` et `Secure` en production, et suppression des commandes jamais payées ni encaissées après `STALE_HOURS`. Le Mobile Money n'est proposé que si `MOBILE_MONEY_ENABLED=1` (par défaut seulement en `dev`) : tant que le vrai paiement n'est pas branché, il est refusé côté serveur et caché côté écran.
+
+**Identité et menu (patron)**
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET, PUT | `/api/restaurant` | Lire / modifier le nom, la couleur (`null` = automatique), le mode de service |
+| POST, DELETE | `/api/restaurant/logo` | Envoyer (corps = le fichier) ou retirer le logo |
+| GET | `/api/theme?color=` | Aperçu : le thème que donnerait cette couleur |
+| GET, POST, PATCH, DELETE | `/api/menu/categories…` | Catégories ; `PUT /api/menu/categories/order` pour l'ordre |
+| POST, DELETE | `/api/menu/items/{id}/photo` | Photo d'un plat (corps = le fichier) |
+| GET | `/media/logo/{slug}`, `/media/dish/{id}` | Images publiques (non sensibles), versionnées donc mises en cache |
+| GET | `/api/client/menu` | Menu du client, groupé par catégories dans l'ordre du patron |
 
 **Paiement**
 
@@ -104,6 +117,13 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 
 **Pages** : `/admin`, `/r/{restaurant}/{cuisine|caisse|patron|historique|menu|cartes|comptes}`.
 
+## Identité du restaurant et thème
+
+- **Une couleur suffit.** Le patron envoie son logo : le serveur en extrait la couleur vive dominante (en ignorant le blanc, le noir, les gris et le transparent). Le patron peut la remplacer, ou revenir à « automatique ».
+- **Le thème est calculé côté serveur** (`app/theme.py`), clair et sombre, à partir de cette seule couleur : la teinte est gardée, la luminosité est ajustée jusqu'à ce que la couleur soit lisible sur le fond de la page, sur le fond teinté des pastilles, et avec le texte des boutons. Contraste minimum visé : 4,7 pour 4,5 exigé (WCAG AA), vérifié par un test sur des milliers de couleurs, du jaune pâle au noir. Un jaune clair devient un jaune foncé en thème clair, et reste vif en thème sombre.
+- **Les images ne sont jamais conservées telles quelles** (`app/images.py`) : relues, vérifiées, redimensionnées (logo 512 px, photo 900 px) et ré-encodées. Cela supprime les métadonnées (position GPS…) et neutralise les fichiers piégés. Seuls PNG, JPEG et WebP sont acceptés (pas de SVG : il peut contenir du code), 5 Mo au plus, et une image « bombe » (énorme une fois ouverte) est refusée.
+- **Mode de service** : `table` (« on vous l'apporte ») ou `comptoir` (« venez la récupérer »), pour un restaurant comme pour un fast food. Seul le message au client change.
+
 ## Décisions de conception
 
 - **La boîte de cartes fait foi.** Pas d'état « libre / occupée » dans le logiciel : moins de pannes, rien à rendre dans le système.
@@ -119,6 +139,7 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 
 - **Pas de migration de base** : un changement de schéma oblige à repartir d'une base neuve.
 - **Secret de webhook unique** (`PAYMENT_SECRET`) : à terme, un par restaurant, lié à son compte marchand.
+- **Images dans la base** : logos et photos sont stockés dans SQLite, sauvegardés avec elle. Pratique pour démarrer ; avec beaucoup de restaurants et de photos, il faudra un stockage d'objets et un CDN.
 - **Un seul processus** : les compteurs d'essais de connexion sont en mémoire, SQLite est en mode WAL avec une connexion par fil d'exécution. Au-delà d'un processus, il faudra une base serveur et un stockage partagé pour ces compteurs.
 - Le jour des chiffres est compté avec `TZ_OFFSET_HOURS` (un décalage fixe, sans heure d'été).
 - Le client suit sa commande par interrogations régulières (pas de notification poussée) ; s'il change de navigateur, il perd le lien avec ses commandes en cours.

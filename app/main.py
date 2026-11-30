@@ -24,6 +24,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .images import BadImage, clean_logo, clean_photo
+from .theme import DEFAULT_COLOR, make_theme, normalize_color
 from .auth import hash_password, new_token, token_hash, verify_password
 from .db import DEMO_MENU, connect, init_db
 
@@ -36,7 +38,7 @@ MAX_ORDERS_PER_10_MIN = 10    # frein contre les envois en rafale
 VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
-PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique")
+PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique", "restaurant")
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
 
@@ -77,12 +79,30 @@ class UserIn(BaseModel):
 class ItemIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     price: int = Field(ge=0, le=1_000_000)
+    description: str = Field(default="", max_length=200)
+    category_id: int | None = None
 
 
 class ItemPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     price: int | None = Field(default=None, ge=0, le=1_000_000)
     available: bool | None = None
+    description: str | None = Field(default=None, max_length=200)
+    category_id: int | None = None   # null explicite = « sans catégorie »
+
+
+class CategoryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class CategoryOrderIn(BaseModel):
+    ids: list[int] = Field(max_length=60)
+
+
+class RestaurantPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=80)
+    brand_color: str | None = None   # null explicite = couleur automatique (celle du logo)
+    service_mode: Literal["table", "comptoir"] | None = None
 
 
 class CardsIn(BaseModel):
@@ -115,6 +135,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
     init_db(conn)
     app = FastAPI(title="WinnerQRCode")
     app.state.db_path = db_path
+
+    def identity(rid: int) -> dict:
+        """Nom, logo, couleur et thème d'un restaurant. La couleur est celle choisie par le patron ;
+        sinon celle du logo ; sinon la couleur par défaut. Tout le reste en est déduit."""
+        r = conn.execute("SELECT slug, name, logo IS NOT NULL AS has_logo, logo_version, logo_color, brand_color, "
+                         "service_mode FROM restaurants WHERE id = ?", (rid,)).fetchone()
+        color = r["brand_color"] or r["logo_color"] or DEFAULT_COLOR
+        return {"slug": r["slug"], "name": r["name"], "service_mode": r["service_mode"],
+                "logo": f"/media/logo/{r['slug']}?v={r['logo_version']}" if r["has_logo"] else None,
+                "color": color, "color_is_auto": r["brand_color"] is None, "logo_color": r["logo_color"],
+                "theme": make_theme(color)}
 
     @contextmanager
     def tx():
@@ -199,9 +230,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/me")
     def me(user: sqlite3.Row = Depends(user_from_cookie)):
-        r = conn.execute("SELECT slug, name FROM restaurants WHERE id = ?", (user["restaurant_id"],)).fetchone()
+        ident = identity(user["restaurant_id"]) if user["restaurant_id"] else None
         return {"name": user["name"], "role": user["role"],
-                "restaurant": dict(r) if r else None}
+                "restaurant": {"slug": ident["slug"], "name": ident["name"], "logo": ident["logo"],
+                               "color": ident["theme"]["light"]["accent"]} if ident else None}
 
     # --- Comptes du personnel (patron, dans son restaurant) ----------------
     def own_user(user_id: int, actor: sqlite3.Row) -> sqlite3.Row:
@@ -260,32 +292,194 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"ok": True}
 
     # --- Menu du restaurant (patron) ---------------------------------------
+    def own_category(category_id: int | None, rid: int) -> None:
+        if category_id is not None and not conn.execute(
+                "SELECT 1 FROM categories WHERE id = ? AND restaurant_id = ?", (category_id, rid)).fetchone():
+            raise HTTPException(400, "Catégorie introuvable")
+
+    ITEM_COLS = "id, name, price, available, description, category_id, photo_version, photo IS NOT NULL AS has_photo"
+
+    def item_out(r) -> dict:
+        d = dict(r)
+        d["available"] = bool(d["available"])
+        d["photo"] = f"/media/dish/{d['id']}?v={d['photo_version']}" if d.pop("has_photo") else None
+        d.pop("photo_version")
+        return d
+
     @app.get("/api/menu/items")
     def menu_items(actor: sqlite3.Row = Depends(require())):
-        rows = conn.execute("SELECT id, name, price, available FROM menu_items "
-                            "WHERE restaurant_id = ? ORDER BY id", (actor["restaurant_id"],)).fetchall()
-        return [dict(r) for r in rows]
+        rows = conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE restaurant_id = ? ORDER BY id",
+                            (actor["restaurant_id"],)).fetchall()
+        return [item_out(r) for r in rows]
 
     @app.post("/api/menu/items")
     def add_menu_item(body: ItemIn, actor: sqlite3.Row = Depends(require())):
-        cur = conn.execute("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
-                           (actor["restaurant_id"], body.name.strip(), body.price))
-        conn.commit()
-        return {"id": cur.lastrowid, **body.model_dump()}
+        own_category(body.category_id, actor["restaurant_id"])
+        with tx():
+            cur = conn.execute(
+                "INSERT INTO menu_items(restaurant_id, name, price, description, category_id) VALUES (?,?,?,?,?)",
+                (actor["restaurant_id"], body.name.strip(), body.price, body.description.strip(), body.category_id))
+        return item_out(conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE id = ?", (cur.lastrowid,)).fetchone())
 
     @app.patch("/api/menu/items/{item_id}")
     def edit_menu_item(item_id: int, body: ItemPatch, actor: sqlite3.Row = Depends(require())):
-        row = conn.execute("SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?",
+        row = conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE id = ? AND restaurant_id = ?",
                            (item_id, actor["restaurant_id"])).fetchone()
         if not row:
             raise HTTPException(404, "Plat introuvable")
         name = body.name.strip() if body.name is not None else row["name"]
         price = body.price if body.price is not None else row["price"]
         avail = int(body.available) if body.available is not None else row["available"]
-        conn.execute("UPDATE menu_items SET name=?, price=?, available=? WHERE id=?",
-                     (name, price, avail, item_id))
-        conn.commit()
-        return {"id": item_id, "name": name, "price": price, "available": bool(avail)}
+        desc = body.description.strip() if body.description is not None else row["description"]
+        cat = body.category_id if "category_id" in body.model_fields_set else row["category_id"]
+        own_category(cat, actor["restaurant_id"])
+        with tx():
+            conn.execute("UPDATE menu_items SET name=?, price=?, available=?, description=?, category_id=? WHERE id=?",
+                         (name, price, avail, desc, cat, item_id))
+        return item_out(conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE id = ?", (item_id,)).fetchone())
+
+    async def read_upload(request: Request) -> bytes:
+        if int(request.headers.get("content-length") or 0) > 6_000_000:
+            raise HTTPException(413, "Image trop lourde (5 Mo maximum)")
+        return await request.body()
+
+    @app.post("/api/menu/items/{item_id}/photo")
+    async def set_item_photo(item_id: int, request: Request, actor: sqlite3.Row = Depends(require())):
+        """Corps de la requête = le fichier image (PNG, JPEG ou WebP). Redimensionné et nettoyé."""
+        if not conn.execute("SELECT 1 FROM menu_items WHERE id = ? AND restaurant_id = ?",
+                            (item_id, actor["restaurant_id"])).fetchone():
+            raise HTTPException(404, "Plat introuvable")
+        try:
+            photo = clean_photo(await read_upload(request))
+        except BadImage as e:
+            raise HTTPException(400, str(e))
+        with tx():
+            conn.execute("UPDATE menu_items SET photo = ?, photo_version = photo_version + 1 WHERE id = ?", (photo, item_id))
+        return item_out(conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE id = ?", (item_id,)).fetchone())
+
+    @app.delete("/api/menu/items/{item_id}/photo")
+    def delete_item_photo(item_id: int, actor: sqlite3.Row = Depends(require())):
+        with tx():
+            cur = conn.execute("UPDATE menu_items SET photo = NULL, photo_version = photo_version + 1 "
+                               "WHERE id = ? AND restaurant_id = ?", (item_id, actor["restaurant_id"]))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Plat introuvable")
+        return {"ok": True}
+
+    @app.get("/api/menu/categories")
+    def list_categories(actor: sqlite3.Row = Depends(require())):
+        rows = conn.execute("SELECT id, name, position FROM categories WHERE restaurant_id = ? ORDER BY position, id",
+                            (actor["restaurant_id"],)).fetchall()
+        return [dict(r) for r in rows]
+
+    @app.post("/api/menu/categories")
+    def add_category(body: CategoryIn, actor: sqlite3.Row = Depends(require())):
+        rid = actor["restaurant_id"]
+        if conn.execute("SELECT COUNT(*) FROM categories WHERE restaurant_id = ?", (rid,)).fetchone()[0] >= 30:
+            raise HTTPException(400, "30 catégories au maximum")
+        pos = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM categories WHERE restaurant_id = ?", (rid,)).fetchone()[0]
+        with tx():
+            cur = conn.execute("INSERT INTO categories(restaurant_id, name, position) VALUES (?,?,?)", (rid, body.name.strip(), pos))
+        return {"id": cur.lastrowid, "name": body.name.strip(), "position": pos}
+
+    @app.patch("/api/menu/categories/{category_id}")
+    def rename_category(category_id: int, body: CategoryIn, actor: sqlite3.Row = Depends(require())):
+        with tx():
+            cur = conn.execute("UPDATE categories SET name = ? WHERE id = ? AND restaurant_id = ?",
+                               (body.name.strip(), category_id, actor["restaurant_id"]))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Catégorie introuvable")
+        return {"id": category_id, "name": body.name.strip()}
+
+    @app.delete("/api/menu/categories/{category_id}")
+    def delete_category(category_id: int, actor: sqlite3.Row = Depends(require())):
+        """Les plats de la catégorie ne sont pas supprimés : ils passent « sans catégorie »."""
+        rid = actor["restaurant_id"]
+        with tx():
+            conn.execute("UPDATE menu_items SET category_id = NULL WHERE category_id = ? AND restaurant_id = ?", (category_id, rid))
+            cur = conn.execute("DELETE FROM categories WHERE id = ? AND restaurant_id = ?", (category_id, rid))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Catégorie introuvable")
+        return {"ok": True}
+
+    @app.put("/api/menu/categories/order")
+    def order_categories(body: CategoryOrderIn, actor: sqlite3.Row = Depends(require())):
+        rid = actor["restaurant_id"]
+        mine = {r[0] for r in conn.execute("SELECT id FROM categories WHERE restaurant_id = ?", (rid,))}
+        if set(body.ids) != mine or len(body.ids) != len(mine):
+            raise HTTPException(400, "La liste doit contenir toutes vos catégories, une seule fois")
+        with tx():
+            conn.executemany("UPDATE categories SET position = ? WHERE id = ?", [(i + 1, cid) for i, cid in enumerate(body.ids)])
+        return {"ok": True}
+
+    # --- Identité du restaurant (patron) : logo, nom, couleur, mode de service ----------
+    @app.get("/api/restaurant")
+    def get_restaurant(actor: sqlite3.Row = Depends(require())):
+        return identity(actor["restaurant_id"])
+
+    @app.put("/api/restaurant")
+    def update_restaurant(body: RestaurantPatch, actor: sqlite3.Row = Depends(require())):
+        rid = actor["restaurant_id"]
+        sets, vals = [], []
+        if body.name is not None:
+            sets.append("name = ?"); vals.append(body.name.strip())
+        if body.service_mode is not None:
+            sets.append("service_mode = ?"); vals.append(body.service_mode)
+        if "brand_color" in body.model_fields_set:   # null = automatique
+            try:
+                color = normalize_color(body.brand_color) if body.brand_color else None
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            sets.append("brand_color = ?"); vals.append(color)
+        if sets:
+            with tx():
+                conn.execute(f"UPDATE restaurants SET {', '.join(sets)} WHERE id = ?", (*vals, rid))
+        return identity(rid)
+
+    @app.post("/api/restaurant/logo")
+    async def set_logo(request: Request, actor: sqlite3.Row = Depends(require())):
+        """Corps de la requête = le fichier du logo. La couleur du restaurant en est déduite automatiquement
+        (sauf si le patron en a choisi une)."""
+        try:
+            logo, color = clean_logo(await read_upload(request))
+        except BadImage as e:
+            raise HTTPException(400, str(e))
+        with tx():
+            conn.execute("UPDATE restaurants SET logo = ?, logo_color = ?, logo_version = logo_version + 1 WHERE id = ?",
+                         (logo, color, actor["restaurant_id"]))
+        return identity(actor["restaurant_id"])
+
+    @app.delete("/api/restaurant/logo")
+    def delete_logo(actor: sqlite3.Row = Depends(require())):
+        with tx():
+            conn.execute("UPDATE restaurants SET logo = NULL, logo_color = NULL, logo_version = logo_version + 1 WHERE id = ?",
+                         (actor["restaurant_id"],))
+        return identity(actor["restaurant_id"])
+
+    @app.get("/api/theme")
+    def theme_preview(color: str, _: sqlite3.Row = Depends(require())):
+        """Aperçu : le thème que donnerait cette couleur (même calcul que pour le client)."""
+        try:
+            return make_theme(color)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    # --- Images publiques (logo, photos de plats) : non sensibles, versionnées donc mises en cache ----
+    IMAGE_HEADERS = {"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"}
+
+    @app.get("/media/logo/{slug}")
+    def media_logo(slug: str):
+        row = conn.execute("SELECT logo FROM restaurants WHERE slug = ?", (slug,)).fetchone()
+        if not row or row["logo"] is None:
+            raise HTTPException(404)
+        return Response(row["logo"], media_type="image/png", headers=IMAGE_HEADERS)
+
+    @app.get("/media/dish/{item_id}")
+    def media_dish(item_id: int):
+        row = conn.execute("SELECT photo FROM menu_items WHERE id = ?", (item_id,)).fetchone()
+        if not row or row["photo"] is None:
+            raise HTTPException(404)
+        return Response(row["photo"], media_type="image/jpeg", headers=IMAGE_HEADERS)
 
     # --- Cartes QR du restaurant (patron) ----------------------------------
     @app.get("/api/cards")
@@ -374,9 +568,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def client_session(card: str | None = Cookie(default=None)):
         """Infos affichées en haut de la page du client."""
         c = current_card(card)
-        name = conn.execute("SELECT name FROM restaurants WHERE id = ?", (c["restaurant_id"],)).fetchone()[0]
-        return {"restaurant": name, "card": c["number"], "mobile_money": mobile_money,
-                "simulation": dev_mode}  # simulation : l'écran propose un faux paiement de test
+        ident = identity(c["restaurant_id"])
+        return {"restaurant": ident["name"], "card": c["number"], "mobile_money": mobile_money,
+                "simulation": dev_mode,  # simulation : l'écran propose un faux paiement de test
+                "logo": ident["logo"], "theme": ident["theme"], "service_mode": ident["service_mode"]}
+
+    @app.get("/api/client/menu")
+    def client_menu(card: str | None = Cookie(default=None)):
+        """Le menu prêt à afficher : plats groupés par catégorie, dans l'ordre choisi par le patron."""
+        c = current_card(card)
+        rid = c["restaurant_id"]
+        cats = conn.execute("SELECT id, name FROM categories WHERE restaurant_id = ? ORDER BY position, id", (rid,)).fetchall()
+        items = [item_out(r) for r in conn.execute(
+            f"SELECT {ITEM_COLS} FROM menu_items WHERE restaurant_id = ? AND available = 1 ORDER BY id", (rid,))]
+        groups = [{"id": cat["id"], "name": cat["name"], "items": [i for i in items if i["category_id"] == cat["id"]]} for cat in cats]
+        loose = [i for i in items if i["category_id"] is None]
+        if loose:
+            groups.append({"id": None, "name": "Autres" if cats else None, "items": loose})
+        return {"categories": [g for g in groups if g["items"]]}
 
     @app.get("/api/my-orders")
     def my_orders(sid: str | None = Cookie(default=None)):
@@ -401,9 +610,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/menu")
     def menu(card: str | None = Cookie(default=None)):
         c = current_card(card)
-        rows = conn.execute("SELECT id, name, price FROM menu_items "
-                            "WHERE restaurant_id = ? AND available = 1", (c["restaurant_id"],)).fetchall()
-        return [dict(r) for r in rows]
+        rows = conn.execute(f"SELECT {ITEM_COLS} FROM menu_items WHERE restaurant_id = ? AND available = 1 ORDER BY id",
+                            (c["restaurant_id"],)).fetchall()
+        return [item_out(r) for r in rows]
 
     @app.post("/api/orders")
     def create_order(body: OrderIn, sid: str | None = Cookie(default=None),
@@ -426,7 +635,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         items, total = [], 0
         for line in body.lines:
             it = conn.execute(
-                "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ? AND available = 1",
+                "SELECT id, name, price FROM menu_items WHERE id = ? AND restaurant_id = ? AND available = 1",
                 (line.item_id, c["restaurant_id"])).fetchone()
             if not it:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")

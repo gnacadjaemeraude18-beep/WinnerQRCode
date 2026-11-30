@@ -617,7 +617,9 @@ def test_client_session_gives_restaurant_card_and_options(app):
     c = web(app)
     assert c.get("/api/client/session").status_code == 401
     c.get("/c/tok-bobo")
-    assert c.get("/api/client/session").json() == {"restaurant": "Bobo", "card": 7, "mobile_money": True, "simulation": True}
+    sess = c.get("/api/client/session").json()
+    assert (sess["restaurant"], sess["card"], sess["mobile_money"], sess["simulation"]) == ("Bobo", 7, True, True)
+    assert sess["logo"] is None and sess["service_mode"] == "table" and sess["theme"]["base"] == "#0e8a5f"   # valeurs par défaut
 
 
 def test_my_orders_lists_only_this_phones_orders_with_their_lines(app):
@@ -724,3 +726,211 @@ def test_cookies_are_secure_in_production(tmp_path, monkeypatch):
     app = _fresh_app(tmp_path, monkeypatch, ENV="prod")
     headers = web(app).get("/c/tok").headers.get_list("set-cookie")
     assert len(headers) == 2 and all("Secure" in h and "HttpOnly" in h for h in headers)
+
+
+# --- Identité du restaurant : logo, couleur automatique, mode de service ------------------------------
+
+def _img(fmt="PNG", size=(200, 200), bg=(255, 255, 255), shape=None, mode="RGB"):
+    """Une image de test : fond uni et, si demandé, un rectangle de couleur au centre."""
+    import io
+    from PIL import Image, ImageDraw
+    im = Image.new(mode, size, bg)
+    if shape:
+        w, h = size
+        ImageDraw.Draw(im).rectangle((w // 4, h // 4, 3 * w // 4, 3 * h // 4), fill=shape)
+    buf = io.BytesIO()
+    im.save(buf, fmt)
+    return buf.getvalue()
+
+
+def _upload(client, path, data):
+    return client.post(path, content=data, headers={"Content-Type": "application/octet-stream"})
+
+
+RED_LOGO = lambda: _img(shape=(210, 40, 40))
+
+
+def test_theme_is_readable_whatever_the_color_the_restaurant_picks():
+    import random
+    from app.theme import make_theme, contrast, to_rgb, normalize_color
+    random.seed(3)
+    colors = ["#ffffff", "#000000", "#ffeb3b", "#fde047", "#ff0000", "#0e8a5f", "#1e3a8a", "#d1d5db", "#777777", "#49af5b"]
+    colors += ["#%06x" % random.randrange(1 << 24) for _ in range(1500)]
+    for c in colors:
+        t = make_theme(c)
+        for mode, surface in (("light", (255, 255, 255)), ("dark", (23, 33, 28))):
+            a, soft, fg = (to_rgb(t[mode][k]) for k in ("accent", "accent_soft", "accent_fg"))
+            assert contrast(a, surface) >= 4.5 and contrast(a, soft) >= 4.5 and contrast(a, fg) >= 4.5, (c, mode)
+    assert make_theme(None)["base"] == "#0e8a5f"
+    assert normalize_color(" #0A5 ") == "#00aa55" and normalize_color("#1E3A8A") == "#1e3a8a"
+    for bad in ("rouge", "#12345", "#gggggg", "", "0e8a5f"):
+        with pytest.raises(ValueError):
+            normalize_color(bad)
+
+
+def test_logo_gives_the_restaurant_its_color_automatically(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    before = patron.get("/api/restaurant").json()
+    assert before["logo"] is None and before["color"] == "#0e8a5f" and before["color_is_auto"] is True
+    ident = _upload(patron, "/api/restaurant/logo", RED_LOGO()).json()
+    r, g, b = (int(ident["color"][i:i + 2], 16) for i in (1, 3, 5))
+    assert ident["logo"].startswith("/media/logo/mama?v=1") and ident["color_is_auto"] is True
+    assert r > 150 and g < 90 and b < 90                                            # la couleur du logo, pas le blanc du fond
+    img = web(app).get(ident["logo"].split("?")[0])
+    assert img.status_code == 200 and img.headers["content-type"] == "image/png" and img.content[:4] == b"\x89PNG"
+    assert "immutable" in img.headers["cache-control"] and img.headers["x-content-type-options"] == "nosniff"
+    c.get("/c/tok-mama")                                                           # le client voit le même logo et la même couleur
+    sess = c.get("/api/client/session").json()
+    assert sess["logo"] == ident["logo"] and sess["theme"]["base"] == ident["color"]
+    assert patron.get("/api/me").json()["restaurant"]["logo"] == ident["logo"]    # et les pages du personnel aussi
+    assert _upload(patron, "/api/restaurant/logo", _img(shape=(30, 60, 200))).json()["logo"].endswith("?v=2")   # nouveau logo = nouvelle version
+    back = patron.delete("/api/restaurant/logo").json()
+    assert back["logo"] is None and back["color"] == "#0e8a5f"
+    assert web(app).get("/media/logo/mama").status_code == 404
+
+
+def test_the_logo_is_rebuilt_not_stored_as_sent(app):
+    import io
+    from PIL import Image
+    patron = login(app, "mama", "patron")
+    ident = _upload(patron, "/api/restaurant/logo", _img("JPEG", size=(2400, 1800), shape=(10, 120, 60))).json()
+    out = Image.open(io.BytesIO(web(app).get(ident["logo"].split("?")[0]).content))
+    assert out.format == "PNG" and max(out.size) == 512                            # redimensionné, ré-encodé
+    assert _upload(patron, "/api/restaurant/logo", _img("WEBP", shape=(10, 120, 60))).status_code == 200  # WebP accepté
+
+
+def test_dangerous_or_wrong_uploads_are_refused(app):
+    patron = login(app, "mama", "patron")
+    item = patron.post("/api/menu/items", json={"name": "Plat", "price": 100}).json()["id"]
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    for data in (svg, b"pas une image", b"", _img("GIF", shape=(1, 2, 3)), b"\x89PNG\r\n\x1a\n" + b"x" * 50):
+        for path in ("/api/restaurant/logo", f"/api/menu/items/{item}/photo"):
+            assert _upload(patron, path, data).status_code == 400, (data[:12], path)
+    assert _upload(patron, "/api/restaurant/logo", b"\xff\xd8\xff" + b"0" * 5_100_000).status_code == 400   # plus de 5 Mo
+    assert patron.post("/api/restaurant/logo", content=b"0" * 6_100_000).status_code == 413                  # annoncé trop gros d'emblée
+    from PIL import Image
+    import io
+    bomb = io.BytesIO()
+    Image.new("1", (9000, 9000)).save(bomb, "PNG")                                 # petit fichier, énorme une fois ouvert
+    assert _upload(patron, "/api/restaurant/logo", bomb.getvalue()).status_code == 400
+    assert patron.get("/api/restaurant").json()["logo"] is None                    # rien n'a été enregistré
+
+
+def test_patron_can_override_the_color_and_go_back_to_automatic(app):
+    patron = login(app, "mama", "patron")
+    _upload(patron, "/api/restaurant/logo", RED_LOGO())
+    chosen = patron.put("/api/restaurant", json={"brand_color": "#1E3A8A"}).json()
+    assert chosen["color"] == "#1e3a8a" and chosen["color_is_auto"] is False and chosen["theme"]["base"] == "#1e3a8a"
+    assert patron.put("/api/restaurant", json={"brand_color": "#0A5"}).json()["color"] == "#00aa55"   # forme courte acceptée
+    assert patron.put("/api/restaurant", json={"brand_color": "rouge"}).status_code == 400
+    assert patron.put("/api/restaurant", json={"name": "Chez Ayaba"}).json()["color"] == "#00aa55"    # un autre réglage ne touche pas la couleur
+    auto = patron.put("/api/restaurant", json={"brand_color": None}).json()
+    assert auto["color_is_auto"] is True and auto["color"] == auto["logo_color"]                       # retour à la couleur du logo
+    assert patron.get("/api/restaurant").json()["name"] == "Chez Ayaba"
+
+
+def test_service_mode_table_or_counter(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    assert patron.get("/api/restaurant").json()["service_mode"] == "table"
+    assert patron.put("/api/restaurant", json={"service_mode": "comptoir"}).json()["service_mode"] == "comptoir"
+    c.get("/c/tok-mama")
+    assert c.get("/api/client/session").json()["service_mode"] == "comptoir"
+    assert patron.put("/api/restaurant", json={"service_mode": "drive"}).status_code == 422
+    assert patron.put("/api/restaurant", json={"name": "x"}).status_code == 422                     # nom trop court
+
+
+def test_identity_settings_are_private_to_each_restaurant_and_to_the_patron(app):
+    mama, bobo, awa = login(app, "mama", "patron"), login(app, "bobo", "patron"), login(app, "mama", "awa")
+    _upload(mama, "/api/restaurant/logo", RED_LOGO())
+    bobo.put("/api/restaurant", json={"service_mode": "comptoir", "brand_color": "#112233", "name": "Bobo Fast"})
+    assert mama.get("/api/restaurant").json()["service_mode"] == "table" and mama.get("/api/restaurant").json()["name"] == "Mama"
+    assert bobo.get("/api/restaurant").json()["logo"] is None                       # le logo de mama n'est pas à bobo
+    for call in (lambda: awa.get("/api/restaurant"), lambda: awa.put("/api/restaurant", json={"name": "Pirate"}),
+                 lambda: _upload(awa, "/api/restaurant/logo", RED_LOGO()), lambda: awa.delete("/api/restaurant/logo"),
+                 lambda: awa.get("/api/theme", params={"color": "#112233"})):
+        assert call().status_code == 403
+    assert web(app).put("/api/restaurant", json={"name": "Pirate"}).status_code == 401
+    assert login(app, "mama", "chef").get("/api/restaurant").status_code == 403
+
+
+def test_theme_preview_uses_the_same_calculation_as_the_client(app):
+    patron = login(app, "mama", "patron")
+    t = patron.get("/api/theme", params={"color": "#ffeb3b"}).json()
+    from app.theme import make_theme
+    assert t == make_theme("#ffeb3b") and t["light"]["accent"] != "#ffeb3b"        # le jaune pâle est assombri pour rester lisible
+    assert patron.get("/api/theme", params={"color": "zzz"}).status_code == 400
+
+
+# --- Menu : catégories, descriptions, photos -----------------------------------------------------------
+
+def test_categories_group_the_clients_menu_in_the_order_chosen_by_the_patron(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    c.get("/c/tok-mama")
+    only = c.get("/api/client/menu").json()["categories"]
+    assert [g["name"] for g in only] == [None] and len(only[0]["items"]) == 4       # sans catégories : une seule liste
+    burgers = patron.post("/api/menu/categories", json={"name": "Burgers"}).json()
+    drinks = patron.post("/api/menu/categories", json={"name": "Boissons"}).json()
+    items = {i["name"]: i["id"] for i in patron.get("/api/menu/items").json()}
+    patron.patch(f"/api/menu/items/{items['Poulet braisé']}", json={"category_id": burgers["id"]})
+    patron.patch(f"/api/menu/items/{items['Jus de bissap']}", json={"category_id": drinks["id"]})
+    groups = c.get("/api/client/menu").json()["categories"]
+    assert [(g["name"], [i["name"] for i in g["items"]]) for g in groups] == [
+        ("Burgers", ["Poulet braisé"]), ("Boissons", ["Jus de bissap"]), ("Autres", ["Poisson braisé", "Alloco"])]
+    assert patron.put("/api/menu/categories/order", json={"ids": [drinks["id"], burgers["id"]]}).status_code == 200
+    assert [g["name"] for g in c.get("/api/client/menu").json()["categories"]][:2] == ["Boissons", "Burgers"]
+    patron.patch(f"/api/menu/items/{items['Jus de bissap']}", json={"available": False})              # un plat retiré disparaît
+    assert "Boissons" not in [g["name"] for g in c.get("/api/client/menu").json()["categories"]]       # et sa catégorie vide aussi
+    assert patron.patch(f"/api/menu/items/{items['Poulet braisé']}", json={"category_id": None}).json()["category_id"] is None
+    assert patron.delete(f"/api/menu/categories/{drinks['id']}").status_code == 200
+    assert patron.get("/api/menu/items").json()[3]["category_id"] is None           # les plats ne sont pas supprimés avec leur catégorie
+    assert patron.put("/api/menu/categories/order", json={"ids": [burgers["id"], burgers["id"]]}).status_code == 400
+    assert patron.patch(f"/api/menu/categories/{burgers['id']}", json={"name": "Sandwichs"}).json()["name"] == "Sandwichs"
+
+
+def test_categories_belong_to_one_restaurant(app):
+    mama, bobo = login(app, "mama", "patron"), login(app, "bobo", "patron")
+    cat = mama.post("/api/menu/categories", json={"name": "Secrète"}).json()["id"]
+    assert bobo.get("/api/menu/categories").json() == []
+    bobo_item = bobo.get("/api/menu/items").json()[0]["id"]
+    assert bobo.patch(f"/api/menu/items/{bobo_item}", json={"category_id": cat}).status_code == 400      # pas la catégorie d'un autre
+    assert bobo.post("/api/menu/items", json={"name": "X", "price": 1, "category_id": cat}).status_code == 400
+    assert bobo.patch(f"/api/menu/categories/{cat}", json={"name": "Pirate"}).status_code == 404
+    assert bobo.delete(f"/api/menu/categories/{cat}").status_code == 404
+    assert mama.get("/api/menu/categories").json()[0]["name"] == "Secrète"
+    assert login(app, "mama", "awa").post("/api/menu/categories", json={"name": "Z"}).status_code == 403
+    assert bobo.put("/api/menu/categories/order", json={"ids": [cat]}).status_code == 400
+
+
+def test_dishes_get_descriptions_and_photos(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    new = patron.post("/api/menu/items", json={"name": "Burger maison", "price": 3000, "description": "  Bœuf, cheddar, oignons  "}).json()
+    assert new["description"] == "Bœuf, cheddar, oignons" and new["photo"] is None
+    assert patron.post("/api/menu/items", json={"name": "Long", "price": 1, "description": "x" * 201}).status_code == 422
+    with_photo = _upload(patron, f"/api/menu/items/{new['id']}/photo", _img("PNG", size=(1600, 1200), shape=(200, 120, 30), mode="RGBA")).json()
+    assert with_photo["photo"] == f"/media/dish/{new['id']}?v=1"
+    import io
+    from PIL import Image
+    pic = web(app).get(f"/media/dish/{new['id']}")
+    assert pic.status_code == 200 and pic.headers["content-type"] == "image/jpeg"
+    assert max(Image.open(io.BytesIO(pic.content)).size) == 900                      # redimensionnée, sans transparence
+    c.get("/c/tok-mama")
+    dish = next(i for g in c.get("/api/client/menu").json()["categories"] for i in g["items"] if i["id"] == new["id"])
+    assert dish["photo"] == with_photo["photo"] and dish["description"] == "Bœuf, cheddar, oignons" and dish["price"] == 3000
+    assert _upload(patron, f"/api/menu/items/{new['id']}/photo", _img("PNG", shape=(1, 2, 3))).json()["photo"].endswith("?v=2")
+    assert patron.delete(f"/api/menu/items/{new['id']}/photo").status_code == 200
+    assert web(app).get(f"/media/dish/{new['id']}").status_code == 404
+    assert patron.patch(f"/api/menu/items/{new['id']}", json={"description": ""}).json()["description"] == ""
+
+
+def test_a_patron_cannot_touch_another_restaurants_dish_photo(app):
+    mama, bobo = login(app, "mama", "patron"), login(app, "bobo", "patron")
+    mama_item = mama.get("/api/menu/items").json()[0]["id"]
+    assert _upload(bobo, f"/api/menu/items/{mama_item}/photo", _img(shape=(5, 5, 5))).status_code == 404
+    assert bobo.delete(f"/api/menu/items/{mama_item}/photo").status_code == 404
+    assert _upload(login(app, "mama", "awa"), f"/api/menu/items/{mama_item}/photo", _img()).status_code == 403
+    assert web(app).post(f"/api/menu/items/{mama_item}/photo", content=_img()).status_code == 401
+    assert web(app).get(f"/media/dish/{mama_item}").status_code == 404              # aucune photo n'a été posée
+
+
+def test_restaurant_page_is_served(app):
+    assert web(app).get("/r/mama/restaurant").status_code == 200

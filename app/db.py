@@ -8,7 +8,13 @@ CREATE TABLE IF NOT EXISTS restaurants (
     slug       TEXT NOT NULL UNIQUE,            -- adresse : /r/<slug>/...
     name       TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1,      -- 0 = suspendu par la plateforme
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- Identité du restaurant : choisie par le patron, tout le reste de l'écran du client s'en déduit.
+    logo         BLOB,                          -- PNG nettoyé, 512 px au plus
+    logo_version INTEGER NOT NULL DEFAULT 0,    -- change à chaque envoi : sert à rafraîchir le cache
+    logo_color   TEXT,                          -- couleur dominante du logo, calculée à l'envoi
+    brand_color  TEXT,                          -- couleur choisie ; vide = automatique (couleur du logo)
+    service_mode TEXT NOT NULL DEFAULT 'table' CHECK (service_mode IN ('table','comptoir'))
 );
 -- Comptes : admin (plateforme, sans restaurant) ou personnel d'un restaurant.
 CREATE TABLE IF NOT EXISTS users (
@@ -35,12 +41,22 @@ CREATE TABLE IF NOT EXISTS cards (
     token         TEXT NOT NULL UNIQUE,
     UNIQUE (restaurant_id, number)
 );
+CREATE TABLE IF NOT EXISTS categories (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+    name          TEXT NOT NULL,
+    position      INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS menu_items (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
     name          TEXT NOT NULL,
     price         INTEGER NOT NULL,             -- en FCFA, entier
-    available     INTEGER NOT NULL DEFAULT 1
+    available     INTEGER NOT NULL DEFAULT 1,
+    category_id   INTEGER REFERENCES categories(id),
+    description   TEXT NOT NULL DEFAULT '',
+    photo         BLOB,                         -- JPEG nettoyé, 900 px au plus
+    photo_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS orders (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1,42 +1,90 @@
-let msgText = "";
-async function call(path, method, body) {
-  return api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-}
+// Menu du patron : catégories, plats avec description et photo.
+let cats = [], items = [], msgText = "";
+const armedDel = {};
+
+const send = (path, method, body) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 async function act(fn, ok) {
   try { await fn(); msgText = ok; } catch (e) { msgText = "Erreur : " + e.message; }
   await load();
 }
+function field(tag, attrs = {}) { const e = el(tag, "field"); Object.assign(e, attrs); return e; }
+function categorySelect(value) {
+  const s = field("select"); s.append(new Option("Sans catégorie", ""));
+  for (const c of cats) s.append(new Option(c.name, c.id)); s.value = value === null || value === undefined ? "" : String(value); return s;
+}
 
-function addForm() {
+function categoriesCard() {
+  const card = el("div", "card"); card.append(el("h2", "", "Catégories"));
+  card.append(el("p", "muted", "Regroupez vos plats (Burgers, Boissons, Desserts…). Vos clients les voient dans cet ordre."));
+  const add = el("form", "chips"); const name = field("input", { placeholder: "Nouvelle catégorie", maxLength: 40, required: true });
+  add.append(name, el("button", "small", "Ajouter"));
+  add.onsubmit = (e) => { e.preventDefault(); act(() => send("/api/menu/categories", "POST", { name: name.value }), `Catégorie « ${name.value} » ajoutée`); };
+  card.append(add);
+  cats.forEach((c, i) => {
+    const row = el("div", "chips"); row.style.marginTop = "10px";
+    const n = field("input", { value: c.name, maxLength: 40 }); n.style.flex = "1 1 160px";
+    const move = (d) => { const ids = cats.map((x) => x.id); [ids[i], ids[i + d]] = [ids[i + d], ids[i]]; act(() => send("/api/menu/categories/order", "PUT", { ids }), "Ordre enregistré"); };
+    const up = el("button", "small", "↑"); up.type = "button"; up.disabled = i === 0; up.setAttribute("aria-label", "Monter"); up.onclick = () => move(-1);
+    const down = el("button", "small", "↓"); down.type = "button"; down.disabled = i === cats.length - 1; down.setAttribute("aria-label", "Descendre"); down.onclick = () => move(1);
+    const save = el("button", "small", "Renommer"); save.type = "button"; save.onclick = () => act(() => send(`/api/menu/categories/${c.id}`, "PATCH", { name: n.value }), "Catégorie renommée");
+    const del = el("button", "small danger", armedDel[c.id] ? "Confirmer ?" : "Supprimer"); del.type = "button";
+    del.onclick = () => {
+      if (!armedDel[c.id]) { armedDel[c.id] = true; del.textContent = "Confirmer ?"; setTimeout(() => { delete armedDel[c.id]; if (del.isConnected) del.textContent = "Supprimer"; }, 4000); return; }
+      delete armedDel[c.id]; act(() => send(`/api/menu/categories/${c.id}`, "DELETE"), `« ${c.name} » supprimée (ses plats sont gardés, sans catégorie)`);
+    };
+    row.append(n, up, down, save, del); card.append(row);
+  });
+  return card;
+}
+
+function newItemCard() {
   const card = el("div", "card"); card.append(el("h2", "", "Nouveau plat"));
-  const f = el("form"); f.style.cssText = "display:grid;gap:10px;grid-template-columns:2fr 1fr auto;align-items:end";
-  const name = el("input", "field"); name.placeholder = "Nom du plat"; name.required = true;
-  const price = el("input", "field"); price.type = "number"; price.min = 0; price.placeholder = "Prix (F)"; price.required = true;
-  f.append(name, price, el("button", "", "Ajouter"));
-  f.onsubmit = (e) => { e.preventDefault(); act(() => call("/api/menu/items", "POST", { name: name.value, price: +price.value }), `« ${name.value} » ajouté`); };
+  const f = el("form", "fields");
+  const name = field("input", { placeholder: "Nom du plat", required: true, maxLength: 80 });
+  const price = field("input", { type: "number", min: 0, placeholder: "Prix (F)", required: true });
+  const cat = categorySelect(null);
+  const desc = field("textarea", { placeholder: "Description (facultatif) : ingrédients, accompagnement…", maxLength: 200, rows: 2 }); desc.className = "field wide";
+  f.append(name, price, cat, desc, el("button", "", "Ajouter le plat"));
+  f.onsubmit = (e) => { e.preventDefault(); act(() => send("/api/menu/items", "POST", { name: name.value, price: +price.value, description: desc.value, category_id: cat.value ? +cat.value : null }), `« ${name.value} » ajouté`); };
   card.append(f); return card;
 }
 
-function row(it) {
-  const tr = el("tr");
-  const name = el("input", "field"); name.value = it.name; name.style.width = "100%";
-  const price = el("input", "field"); price.type = "number"; price.min = 0; price.value = it.price; price.style.width = "7em";
-  const save = el("button", "small", "Enregistrer");
-  save.onclick = () => act(() => call(`/api/menu/items/${it.id}`, "PATCH", { name: name.value, price: +price.value }), `« ${name.value} » enregistré`);
-  const tog = el("button", "small " + (it.available ? "" : "danger"), it.available ? "Disponible" : "Indisponible");
-  tog.onclick = () => act(() => call(`/api/menu/items/${it.id}`, "PATCH", { available: !it.available }), `« ${it.name} » ${it.available ? "retiré du menu" : "remis au menu"}`);
-  const c1 = el("td"); c1.append(name); const c2 = el("td"); c2.append(price, " F"); const c3 = el("td", "num"); c3.append(tog, save);
-  tr.append(c1, c2, c3); return tr;
+function itemCard(it) {
+  const card = el("div", "card item");
+  const left = el("div"); left.style.cssText = "display:flex;flex-direction:column;gap:8px;align-items:flex-start";
+  if (it.photo) { const i = el("img", "thumb"); i.src = it.photo; i.alt = it.name; left.append(i); } else left.append(el("div", "thumb", "Pas de photo"));
+  const file = el("input"); file.type = "file"; file.accept = "image/png,image/jpeg,image/webp"; file.style.display = "none";
+  file.onchange = () => { if (file.files[0]) act(() => api(`/api/menu/items/${it.id}/photo`, { method: "POST", body: file.files[0] }), `Photo de « ${it.name} » enregistrée`); };
+  const pick = el("button", "small", it.photo ? "Changer la photo" : "Ajouter une photo"); pick.type = "button"; pick.onclick = () => file.click();
+  left.append(pick, file);
+  if (it.photo) { const rm = el("button", "small danger", "Retirer la photo"); rm.type = "button"; rm.onclick = () => act(() => send(`/api/menu/items/${it.id}/photo`, "DELETE"), "Photo retirée"); left.append(rm); }
+
+  const right = el("div", "fields");
+  const name = field("input", { value: it.name, maxLength: 80 }); const price = field("input", { type: "number", min: 0, value: it.price });
+  const cat = categorySelect(it.category_id);
+  const desc = field("textarea", { value: it.description, maxLength: 200, rows: 2, placeholder: "Description (facultatif)" }); desc.className = "field wide";
+  const save = el("button", "small", "Enregistrer"); save.type = "button";
+  save.onclick = () => act(() => send(`/api/menu/items/${it.id}`, "PATCH", { name: name.value, price: +price.value, description: desc.value, category_id: cat.value ? +cat.value : null }), `« ${name.value} » enregistré`);
+  const tog = el("button", "small " + (it.available ? "" : "danger"), it.available ? "Disponible" : "Indisponible"); tog.type = "button";
+  tog.onclick = () => act(() => send(`/api/menu/items/${it.id}`, "PATCH", { available: !it.available }), `« ${it.name} » ${it.available ? "retiré du menu" : "remis au menu"}`);
+  const actions = el("div", "chips"); actions.className = "chips wide"; actions.append(tog, save);
+  right.append(name, price, cat, desc, actions);
+  card.append(left, right); return card;
 }
 
 async function load() {
-  const items = await api("/api/menu/items");
-  const main = document.getElementById("main");
-  main.replaceChildren(addForm());
-  const msg = el("div", "muted", msgText); msg.style.margin = "8px 0"; msg.style.minHeight = "1.4em";
-  const card = el("div", "card"); card.append(el("h2", "", "Plats du restaurant"));
-  if (!items.length) card.append(el("div", "muted", "Aucun plat pour l'instant : ajoutez le premier ci-dessus."));
-  else { const t = el("table"); for (const it of items) t.append(row(it)); card.append(t); }
-  main.append(msg, card);
+  [cats, items] = await Promise.all([api("/api/menu/categories"), api("/api/menu/items")]);
+  const main = document.getElementById("main"); main.replaceChildren();
+  if (msgText) { const m = el("div", "card", msgText); m.style.cssText = "margin-bottom:16px;border-color:var(--wait)"; main.append(m); }
+  main.append(categoriesCard(), newItemCard());
+  if (!items.length) { main.append(el("div", "empty", "Aucun plat pour l'instant : ajoutez le premier ci-dessus.")); return; }
+  const groups = [...cats.map((c) => [c.name, items.filter((i) => i.category_id === c.id)]), [cats.length ? "Sans catégorie" : "Plats", items.filter((i) => i.category_id === null)]];
+  for (const [title, list] of groups) {
+    if (!list.length) continue;
+    const h = el("h2", "", `${title} (${list.length})`); h.style.margin = "22px 0 10px"; main.append(h);
+    const g = el("div"); g.style.cssText = "display:flex;flex-direction:column;gap:12px";
+    for (const it of list) g.append(itemCard(it));
+    main.append(g);
+  }
 }
 (async () => { if (await init()) load().catch(() => {}); })();
