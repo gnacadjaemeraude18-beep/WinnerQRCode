@@ -36,15 +36,20 @@ function minutesSince(sqlUtc) {  // SQLite stocke en UTC : "AAAA-MM-JJ HH:MM:SS"
   return Math.max(0, Math.round((Date.now() - new Date(sqlUtc.replace(" ", "T") + "Z")) / 60000));
 }
 
-async function poll(fn, ms = 3000) {
-  const dot = document.getElementById("dot");
+async function init() {  // vérifie la connexion, affiche le nom et le bouton de déconnexion
   let me;
-  try { me = await api("/api/me"); } catch (e) { return; }
+  try { me = await api("/api/me"); } catch (e) { return null; }
   const who = document.getElementById("who");
   who.textContent = `${me.name} (${me.role}) `;
   const out = el("button", "link", "Déconnexion");
   out.onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); };
   who.append(out);
+  return me;
+}
+
+async function poll(fn, ms = 3000) {
+  const dot = document.getElementById("dot");
+  if (!(await init())) return;
   const tick = async () => {
     try { await fn(); dot.className = "dot"; } catch (e) { dot.className = "dot off"; }
   };

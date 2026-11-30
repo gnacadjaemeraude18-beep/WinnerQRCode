@@ -31,6 +31,10 @@ class LoginIn(BaseModel):
     password: str
 
 
+class PasswordIn(BaseModel):
+    password: str = Field(min_length=6, max_length=100)
+
+
 class UserIn(BaseModel):
     name: str = Field(min_length=2, max_length=40)
     role: str
@@ -124,6 +128,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def list_users(_: sqlite3.Row = Depends(require())):
         rows = conn.execute("SELECT id, name, role, active FROM users ORDER BY name").fetchall()
         return [dict(r) for r in rows]
+
+    @app.post("/api/users/{user_id}/reactivate")
+    def reactivate_user(user_id: int, _: sqlite3.Row = Depends(require())):
+        cur = conn.execute("UPDATE users SET active = 1 WHERE id = ?", (user_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Compte introuvable")
+        return {"ok": True}
+
+    @app.post("/api/users/{user_id}/password")
+    def reset_password(user_id: int, body: PasswordIn, actor: sqlite3.Row = Depends(require())):
+        """Nouveau mot de passe (oubli). Les sessions ouvertes de ce compte sont coupées."""
+        salt, digest = hash_password(body.password)
+        cur = conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?",
+                           (salt, digest, user_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Compte introuvable")
+        if user_id != actor["id"]:  # le patron qui change son propre mot de passe reste connecté
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return {"ok": True}
 
     @app.post("/api/users/{user_id}/deactivate")
     def deactivate_user(user_id: int, me_: sqlite3.Row = Depends(require())):
@@ -284,7 +309,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     # --- Pages web du personnel --------------------------------------------
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
-    for name in ("cuisine", "caisse", "patron"):
+    for name in ("cuisine", "caisse", "patron", "comptes"):
         app.add_api_route(f"/{name}", (lambda n=name: FileResponse(STATIC / f"{n}.html")),
                           methods=["GET"], include_in_schema=False)
 

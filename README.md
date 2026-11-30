@@ -35,12 +35,13 @@ Créer le premier compte (patron), puis les autres :
     python -m tools.create_user awa caissier
     python -m tools.create_user chef cuisine
 
-Ensuite le patron peut créer ou désactiver des comptes via `POST /api/users` et `POST /api/users/{id}/deactivate`.
+Ensuite le patron gère les comptes depuis la page `/comptes` : créer, désactiver / réactiver, changer un mot de passe (les sessions ouvertes du compte sont alors coupées).
 Mots de passe hachés (scrypt), session de 12 h, blocage 5 min après 5 échecs.
 
 ## Pages web du personnel
 - `/cuisine` : commandes payées, boutons Commencer / Prête / Servie
 - `/caisse` : commandes en attente, bouton « Payé en espèces » (2 clics)
+- `/comptes` : gestion des comptes (patron)
 - `/patron` : chiffre du jour, espèces / Mobile Money, espèces par caissier, plats les plus vendus
 
 ## Reste à faire (sur PC)

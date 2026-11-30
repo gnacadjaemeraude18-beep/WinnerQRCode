@@ -160,7 +160,31 @@ def test_logout_ends_session(app):
 
 def test_staff_pages_are_served(app):
     c = phone(app)
-    for page in ("cuisine", "caisse", "patron"):
+    for page in ("cuisine", "caisse", "patron", "comptes"):
         r = c.get(f"/{page}")
         assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert c.get("/static/staff.js").status_code == 200
+
+
+def test_patron_resets_password_and_reactivates(app):
+    mama, awa = login(app, "mama"), login(app, "awa")
+    uid = next(u["id"] for u in mama.get("/api/users").json() if u["name"] == "awa")
+    assert awa.post(f"/api/users/{uid}/password", json={"password": "nouveau123"}).status_code == 403
+    assert mama.post(f"/api/users/{uid}/password", json={"password": "court"}).status_code == 422
+    assert mama.post(f"/api/users/{uid}/password", json={"password": "nouveau123"}).status_code == 200
+    assert awa.get("/api/me").status_code == 401  # ses anciennes sessions sont coupées
+    assert phone(app).post("/api/login", json={"name": "awa", "password": PW}).status_code == 401
+    assert phone(app).post("/api/login", json={"name": "awa", "password": "nouveau123"}).status_code == 200
+    mama.post(f"/api/users/{uid}/deactivate")
+    assert phone(app).post("/api/login", json={"name": "awa", "password": "nouveau123"}).status_code == 401
+    assert mama.post(f"/api/users/{uid}/reactivate").status_code == 200
+    assert phone(app).post("/api/login", json={"name": "awa", "password": "nouveau123"}).status_code == 200
+    assert mama.post("/api/users/999/reactivate").status_code == 404
+
+
+def test_patron_keeps_own_session_when_changing_own_password(app):
+    mama = login(app, "mama")
+    mid = next(u["id"] for u in mama.get("/api/users").json() if u["name"] == "mama")
+    assert mama.post(f"/api/users/{mid}/password", json={"password": "nouveau123"}).status_code == 200
+    assert mama.get("/api/me").status_code == 200
+    assert mama.post(f"/api/users/{mid}/deactivate").status_code == 400  # pas son propre compte
