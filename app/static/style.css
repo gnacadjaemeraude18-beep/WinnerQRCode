@@ -43,3 +43,5 @@ textarea.field { resize: vertical; font-family: inherit; }
 .fields { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
 .fields .wide { grid-column: 1 / -1; }
 .chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.overlay.pw { z-index: 50; overflow-y: auto; }
+.overlay.pw form { display: flex; flex-direction: column; gap: 12px; width: min(420px, 100%); }

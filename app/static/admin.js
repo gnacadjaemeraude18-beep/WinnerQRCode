@@ -1,6 +1,12 @@
 // Page du propriétaire : vue d'ensemble, détail d'un restaurant, abonnement, administrateurs, mon compte.
 // L'administrateur voit l'ACTIVITÉ des restaurants (nombres, dates), jamais leurs commandes ni leur argent.
 let overview = null, admins = [], selected = null, detail = null, msgText = "", showNew = false;
+const ACCT = { actif: ["Actif", "var(--ok)"], jamais_connecte: ["Jamais connecté", "var(--wait)"], a_changer: ["Doit choisir son mot de passe", "var(--wait)"], provisoire_expire: ["Provisoire expiré", "var(--danger)"] };
+function acctBadge(u) { const [t, c] = ACCT[u.state] || ACCT.actif; const b = el("span", "", t); b.style.cssText = `color:${c};border:1px solid ${c};border-radius:99px;padding:2px 10px;font-size:.8rem;white-space:nowrap`; return b; }
+function reveal(r, name, role, title) {
+  const o = revealPassword({ name, role, password: r.temporary_password, days: r.expires_in_days, title });
+  o.onclose = () => load();
+}
 
 const send = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 async function act(fn, ok) {
@@ -69,27 +75,47 @@ function detailBlock() {
   pay.append(date, setDate); card.append(pay);
   card.append(el("p", "muted small", "Le suivi est manuel : un abonnement expiré ne bloque pas le restaurant. Pour le bloquer, utilisez « Suspendre »."));
 
-  // patrons
+  // patrons : le propriétaire ne choisit JAMAIS leur mot de passe
   card.append(el("h2", "", "Patrons"));
   for (const p of d.patrons) {
     const row = el("div", "chips"); row.style.marginTop = "8px";
-    row.append(el("b", "", p.name), el("span", "muted", p.active ? "" : "(désactivé)"));
-    const pw = field({ type: "password", placeholder: "Nouveau mot de passe", minLength: 8, autocomplete: "new-password" }); pw.style.maxWidth = "14rem";
-    const set = el("button", "small", "Changer le mot de passe"); set.type = "button";
-    set.onclick = () => act(() => send(`/api/admin/users/${p.id}/password`, { password: pw.value }), `Mot de passe de « ${p.name} » changé (ses sessions sont coupées)`);
-    row.append(pw, set); card.append(row);
+    row.append(el("b", "", p.name), acctBadge(p), el("span", "muted", p.active ? "" : "(désactivé)"));
+    const set = el("button", "small", "Nouveau mot de passe provisoire"); set.type = "button";
+    set.onclick = () => { if (!set.dataset.armed) { set.dataset.armed = "1"; set.textContent = "Confirmer ?"; setTimeout(() => { delete set.dataset.armed; if (set.isConnected) set.textContent = "Nouveau mot de passe provisoire"; }, 4000); return; }
+      send(`/api/admin/users/${p.id}/reset-password`).then((r) => reveal(r, p.name, "patron", "Nouveau mot de passe provisoire")).catch((e) => { msgText = "Erreur : " + e.message; load(); }); };
+    const del = el("button", "small danger", "Supprimer"); del.type = "button"; del.title = "Définitif";
+    del.onclick = () => { if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = "Supprimer pour toujours ?"; setTimeout(() => { delete del.dataset.armed; if (del.isConnected) del.textContent = "Supprimer"; }, 5000); return; }
+      api(`/api/admin/users/${p.id}`, { method: "DELETE" }).then(() => { msgText = `Patron « ${p.name} » supprimé.`; load(); }).catch((e) => { msgText = "Erreur : " + e.message; load(); }); };
+    row.append(set, del); card.append(row);
   }
+  card.append(el("p", "muted small", "Le patron remplace ce mot de passe provisoire dès sa première connexion : vous ne connaîtrez jamais son vrai mot de passe."));
   const add = el("form", "chips"); add.style.marginTop = "12px";
-  const an = field({ placeholder: "Nom du nouveau patron", required: true, minLength: 2 }), ap = field({ type: "password", placeholder: "Mot de passe (8+)", required: true, minLength: 8, autocomplete: "new-password" });
-  add.append(an, ap, el("button", "small", "Ajouter un patron"));
-  add.onsubmit = (e) => { e.preventDefault(); act(() => send(`/api/admin/restaurants/${d.id}/patrons`, { name: an.value, role: "patron", password: ap.value }), `Patron « ${an.value} » ajouté`); };
+  const an = field({ placeholder: "Nom du nouveau patron", required: true, minLength: 2 });
+  add.append(an, el("button", "small", "Ajouter un patron"));
+  add.onsubmit = (e) => { e.preventDefault(); send(`/api/admin/restaurants/${d.id}/patrons`, { name: an.value }).then((r) => reveal(r, r.name, "patron", "Patron ajouté")).catch((err) => { msgText = "Erreur : " + err.message; load(); }); };
   card.append(add);
 
   // suspension
   card.append(el("h2", "", "Accès"));
   const sus = el("button", "small " + (d.active ? "danger" : ""), d.active ? "Suspendre ce restaurant" : "Réactiver ce restaurant"); sus.type = "button";
   sus.onclick = () => act(() => send(`/api/admin/restaurants/${d.id}/${d.active ? "suspend" : "activate"}`), d.active ? "Restaurant suspendu : son équipe est déconnectée et ses clients ne peuvent plus commander" : "Restaurant réactivé");
-  card.append(sus); return card;
+  card.append(sus);
+
+  // suppression définitive
+  card.append(el("h2", "", "Supprimer ce restaurant"));
+  if (d.active) card.append(el("p", "muted small", "La suppression est définitive et efface toutes ses données (commandes, équipe, menu, cartes). Suspendez d'abord le restaurant pour la rendre possible."));
+  else {
+    card.append(el("p", "muted small", "DÉFINITIF : toutes les données de ce restaurant seront effacées (commandes, équipe, menu, cartes, réglages). Une copie de sécurité de la base est faite juste avant, sur le serveur. Refusé s'il reste un paiement en ligne à régler."));
+    const row = el("div", "chips");
+    const confirm = field({ placeholder: `Tapez « ${d.slug} » pour confirmer`, autocomplete: "off" }); confirm.style.maxWidth = "18rem";
+    const go = el("button", "small danger", "Supprimer définitivement"); go.type = "button"; go.disabled = true;
+    confirm.oninput = () => { go.disabled = confirm.value !== d.slug; };
+    go.onclick = () => send(`/api/admin/restaurants/${d.id}/delete`, { confirm: confirm.value })
+      .then((r) => { selected = null; msgText = `Restaurant « ${d.name} » supprimé.` + (r.backup ? ` Copie de sécurité : ${r.backup}` : ""); load(); })
+      .catch((e) => { msgText = "Erreur : " + e.message; load(); });
+    row.append(confirm, go); card.append(row);
+  }
+  return card;
 }
 
 function newRestaurantBlock() {
@@ -97,42 +123,37 @@ function newRestaurantBlock() {
   det.append(el("summary", "", "Nouveau restaurant"));
   const f = el("form"); f.style.cssText = "display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));align-items:end;margin-top:12px";
   const mk = (ph, type = "text") => field({ placeholder: ph, type, required: true });
-  const name = mk("Nom du restaurant"), slug = mk("Adresse (ex : chez-ayaba)"), pn = mk("Nom du patron"), pp = mk("Mot de passe du patron", "password");
-  pp.minLength = 8; pp.autocomplete = "new-password"; slug.pattern = "[a-z0-9][a-z0-9\\-]{1,38}[a-z0-9]"; slug.title = "minuscules, chiffres et tirets";
+  const name = mk("Nom du restaurant"), slug = mk("Adresse (ex : chez-ayaba)"), pn = mk("Nom du patron");
+  slug.pattern = "[a-z0-9][a-z0-9\\-]{1,38}[a-z0-9]"; slug.title = "minuscules, chiffres et tirets";
   const cards = field({ type: "number", value: 20, min: 0, max: 200, title: "Nombre de cartes QR" });
   const demo = el("label", "muted"); const cb = el("input"); cb.type = "checkbox"; demo.append(cb, " Menu d'exemple");
-  f.append(name, slug, pn, pp, cards, demo, el("button", "", "Créer"));
+  f.append(name, slug, pn, cards, demo, el("button", "", "Créer"));
   f.onsubmit = (e) => { e.preventDefault(); showNew = false;
-    act(async () => { const r = await send("/api/admin/restaurants", { name: name.value, slug: slug.value, patron_name: pn.value, patron_password: pp.value, cards: +cards.value, demo_menu: cb.checked }); selected = r.id; },
-      `Restaurant créé : essai gratuit commencé. Page du patron : /r/${slug.value}/patron`); };
+    send("/api/admin/restaurants", { name: name.value, slug: slug.value, patron_name: pn.value, cards: +cards.value, demo_menu: cb.checked })
+      .then((r) => { selected = r.id; msgText = `Restaurant créé : essai gratuit commencé. Page du patron : /r/${r.slug}/patron`; reveal(r, r.patron, "patron", "Restaurant créé"); })
+      .catch((err) => { msgText = "Erreur : " + err.message; load(); }); };
   det.append(f); return det;
 }
 
 function adminsBlock() {
   const card = el("div", "card"); card.append(el("h2", "", "Administrateurs de la plateforme"));
-  card.append(el("p", "muted small", "Ils ont accès à cette page, mais jamais aux commandes ni à l'argent des restaurants."));
+  card.append(el("p", "muted small", "Ils ont accès à cette page, mais jamais aux commandes ni à l'argent des restaurants. Leur mot de passe provisoire est généré par le système : ils le remplacent dès leur première connexion."));
   for (const a of admins) {
-    const row = el("div", "chips"); row.style.marginTop = "8px"; row.append(el("b", "", a.name), el("span", "muted", a.active ? "" : "(désactivé)"));
+    const row = el("div", "chips"); row.style.marginTop = "8px"; row.append(el("b", "", a.name), acctBadge(a), el("span", "muted", a.active ? "" : "(désactivé)"));
     if (a.name !== me.name) {
       const b = el("button", "small " + (a.active ? "danger" : ""), a.active ? "Désactiver" : "Réactiver"); b.type = "button";
       b.onclick = () => act(() => send(`/api/admin/admins/${a.id}/${a.active ? "deactivate" : "reactivate"}`), a.active ? `« ${a.name} » désactivé` : `« ${a.name} » réactivé`); row.append(b);
-    } else row.append(el("span", "muted small", "c'est vous"));
+      const del = el("button", "small danger", "Supprimer"); del.type = "button";
+      del.onclick = () => { if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = "Supprimer pour toujours ?"; setTimeout(() => { delete del.dataset.armed; if (del.isConnected) del.textContent = "Supprimer"; }, 5000); return; }
+        act(() => api(`/api/admin/admins/${a.id}`, { method: "DELETE" }), `« ${a.name} » supprimé`); };
+      row.append(del);
+    } else row.append(el("span", "muted small", "c'est vous : « Changer mon mot de passe » en haut"));
     card.append(row);
   }
   const f = el("form", "chips"); f.style.marginTop = "12px";
-  const n = field({ placeholder: "Nom", required: true, minLength: 2 }), p = field({ type: "password", placeholder: "Mot de passe (8+)", required: true, minLength: 8, autocomplete: "new-password" });
-  f.append(n, p, el("button", "small", "Ajouter un administrateur"));
-  f.onsubmit = (e) => { e.preventDefault(); act(() => send("/api/admin/admins", { name: n.value, password: p.value }), `Administrateur « ${n.value} » ajouté`); };
-  card.append(f); return card;
-}
-
-function accountBlock() {
-  const card = el("div", "card"); card.append(el("h2", "", "Mon mot de passe"));
-  const f = el("form", "chips");
-  const cur = field({ type: "password", placeholder: "Mot de passe actuel", required: true, autocomplete: "current-password" });
-  const nw = field({ type: "password", placeholder: "Nouveau (8 caractères minimum)", required: true, minLength: 8, autocomplete: "new-password" });
-  f.append(cur, nw, el("button", "small", "Changer"));
-  f.onsubmit = (e) => { e.preventDefault(); act(() => send("/api/admin/me/password", { current_password: cur.value, new_password: nw.value }), "Mot de passe changé. Vos autres appareils sont déconnectés."); };
+  const n = field({ placeholder: "Nom du nouvel administrateur", required: true, minLength: 2 });
+  f.append(n, el("button", "small", "Ajouter un administrateur"));
+  f.onsubmit = (e) => { e.preventDefault(); send("/api/admin/admins", { name: n.value }).then((r) => reveal(r, r.name, "administrateur", "Administrateur ajouté")).catch((err) => { msgText = "Erreur : " + err.message; load(); }); };
   card.append(f); return card;
 }
 
@@ -146,6 +167,5 @@ async function load() {
   if (detail) { const sp = el("div"); sp.style.height = "16px"; main.append(sp, detailBlock()); }
   const sp2 = el("div"); sp2.style.height = "16px"; main.append(sp2, newRestaurantBlock());
   const sp3 = el("div"); sp3.style.height = "16px"; main.append(sp3, adminsBlock());
-  const sp4 = el("div"); sp4.style.height = "16px"; main.append(sp4, accountBlock());
 }
 (async () => { me = await init(); if (me) load().catch(() => {}); })();

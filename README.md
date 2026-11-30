@@ -42,7 +42,7 @@ Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` 
 | Compte | Page | Rôle |
 |---|---|---|
 | **Administrateur** (la plateforme) | `/admin` | Vue d'ensemble, suivi des abonnements, réinitialisation du mot de passe d'un patron, gestion des administrateurs, création et suspension de restaurants. Voit l'**activité** des restaurants, jamais leurs commandes ni leur argent. |
-| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, **`restaurant`** (logo, nom, couleur, mode de service, aperçu de l'écran client), **`paiement`** (relier son compte de paiement), `menu` (catégories, descriptions, photos), `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
+| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, **`restaurant`** (logo, nom, couleur, mode de service, aperçu de l'écran client), **`paiement`** (relier son compte de paiement), `menu` (catégories, descriptions, photos), `cartes` QR à imprimer, `comptes` de l'équipe (créer, réinitialiser un mot de passe, désactiver, supprimer). Peut dépanner à la caisse et en cuisine. |
 | **Caissier** (plusieurs possibles) | `/r/<restaurant>/caisse` | Voit **seulement** les clients qui paient en espèces. Encaisse, donne le code, peut annuler un clic par erreur (lui ou le patron) tant que le client n'a pas tapé son code. |
 | **Cuisine** | `/r/<restaurant>/cuisine` | Voit les commandes payées, les fait avancer : commencer, prête, servie. |
 | **Client** (sans compte) | `/c/<jeton>` (le QR de sa carte) | Voit le menu aux couleurs du restaurant (logo, catégories, photos), commande, choisit son paiement, tape son code, suit sa commande. Rien à installer, aucun compte. |
@@ -55,7 +55,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt            # pour lancer aussi les tests : pip install -r requirements-dev.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 121 tests
+pytest                                           # 131 tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -74,19 +74,22 @@ pytest                                           # 121 tests
 | `SECRETS_KEY` | Chiffre les clés de paiement des restaurants (`python -m tools.make_secrets_key`) ; **obligatoire en `prod`** | — |
 | `MOBILE_MONEY_ENABLED` | Interrupteur général du paiement en ligne : `1` seulement une fois FedaPay validé en sandbox | `1` en `dev`, `0` sinon |
 | `TRIAL_DAYS` | Essai offert à un nouveau restaurant | `30` |
+| `TEMP_PASSWORD_DAYS` | Validité d'un mot de passe provisoire non encore remplacé | `7` |
 | `STALE_HOURS` | Délai après lequel une commande jamais payée et jamais encaissée disparaît | `6` |
 
 ## Sécurité en bref
 
 - Le restaurant est toujours déduit de la **session** du personnel ou de la **carte scannée**, jamais d'un identifiant envoyé par le navigateur.
-- Mots de passe hachés (scrypt), session de 12 h, blocage 5 minutes après 5 échecs de connexion.
-- Les prix sont calculés côté serveur. Le webhook de paiement exige une signature HMAC.
+- **Personne ne connaît le mot de passe de quelqu'un d'autre.** Un compte créé ou réinitialisé reçoit un mot de passe **provisoire généré par le système** (nom + poste + 8 caractères au hasard, par exemple `Awa-Caissier-K7P2-M9XQ`), affiché une seule fois à celui qui le transmet. À sa **première connexion**, la personne doit choisir le sien : tant qu'elle ne l'a pas fait, rien d'autre ne fonctionne. Le provisoire expire au bout de 7 jours, et d'une heure une fois utilisé pour se connecter. **Chacun peut changer son mot de passe à tout moment** (lien « Changer mon mot de passe » sur toutes les pages).
+- Mots de passe hachés (scrypt), 8 caractères minimum, mots de passe courants refusés, session de 12 h, blocage 5 minutes après 5 échecs.
+- **Suppression** : un patron peut supprimer un compte de son équipe, et le propriétaire un patron, un administrateur ou un restaurant entier (suspension préalable, adresse retapée, copie de sécurité faite avant, refusé s'il reste un paiement à rembourser). Le nom d'un caissier qui a encaissé reste dans l'historique sous la forme « awa (supprimé) ».
+- Les prix sont calculés côté serveur. Le serveur vérifie lui-même chaque paiement en ligne auprès du service de paiement.
 - Un code d'encaissement est unique parmi les commandes en attente, ne marche que pour sa commande et le téléphone du client qui l'a passée, et se bloque après 5 essais faux.
 - Aucune route ne modifie le montant, le statut ou le caissier d'une commande déjà enregistrée.
 
 ## État du projet
 
-**Fait et testé (121 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé (131 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
 - [ ] **Valider FedaPay en sandbox** (guide : `docs/deploiement.md`, section 9). Le code est prêt, mais n'a jamais parlé au vrai service.
@@ -118,7 +121,7 @@ tools/
   make_secrets_key.py    génère la clé de chiffrement
   rotate_secrets_key.py  change la clé de chiffrement
 tests/
-  test_flow.py      121 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
+  test_flow.py      131 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
 docs/
   architecture.md   documentation technique
   securite.md       menaces et protections

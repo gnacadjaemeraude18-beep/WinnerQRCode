@@ -155,20 +155,43 @@ def connect(path: str) -> Db:
 # sans perdre une seule ligne. Exemple d'une future migration :
 #     (2, "ALTER TABLE restaurants ADD COLUMN phone TEXT;"),
 # Chaque migration s'applique une seule fois, dans une transaction (tout ou rien), après une sauvegarde automatique.
-MIGRATIONS: list[tuple[int, str]] = []
+MIGRATIONS: list[tuple[int, str]] = [
+    # 2 : mots de passe provisoires. Un compte créé ou réinitialisé par quelqu'un d'autre reçoit un mot de passe
+    # provisoire qu'il DOIT changer à la première connexion : ainsi personne ne connaît le mot de passe d'un autre.
+    (2, """
+        ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE users ADD COLUMN temp_expires_at TEXT;       -- limite de validité du mot de passe provisoire
+        ALTER TABLE users ADD COLUMN last_login_at TEXT;         -- vide = jamais connecté depuis le dernier provisoire
+        ALTER TABLE users ADD COLUMN password_changed_at TEXT;
+    """),
+    # 3 : suppression d'un compte. La ligne est gardée (l'historique des encaissements doit rester lisible),
+    # mais le compte est inutilisable pour toujours et disparaît des listes.
+    (3, "ALTER TABLE users ADD COLUMN deleted_at TEXT;"),
+]
 
 
 class MigrationError(RuntimeError):
     pass
 
 
-def _backup_before_migration(conn, path: str, version: int) -> str | None:
+def safety_copy(conn, label: str) -> str | None:
+    """Copie de sécurité autonome (un seul fichier) à côté de la base, avant une opération irréversible.
+    Renvoie le nom du fichier, ou None pour une base vide ou en mémoire."""
+    import os
+    import time as _time
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    return _backup_before_migration(conn, path, label)
+
+
+def _backup_before_migration(conn, path: str, version) -> str | None:
     """Copie de sécurité à côté de la base, avant de la modifier. Rien à faire pour une base vide."""
     import os
     import time as _time
     if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
-    target = f"{path}.avant-migration-{version}-{_time.strftime('%Y%m%d-%H%M%S')}"
+    target = f"{path}.avant-{version}-{_time.strftime('%Y%m%d-%H%M%S')}"
     import sqlite3 as _sqlite3
     dest = _sqlite3.connect(target)
     try:
@@ -191,7 +214,8 @@ def init_db(conn) -> None:
     if applied and max(applied) > latest:
         raise MigrationError(f"Cette base est plus récente (version {max(applied)}) que l'application (version {latest}). "
                              "Mettez l'application à jour : ne la faites jamais tourner sur une base plus récente.")
-    if 1 not in applied:
+    brand_new = 1 not in applied
+    if brand_new:
         existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")} - {"schema_migrations"}
         if existing and not {"restaurants", "orders", "payments", "payment_settings"} <= existing:
             raise MigrationError("Cette base vient d'une ancienne version de développement et ne peut pas être mise à niveau. "
@@ -201,9 +225,9 @@ def init_db(conn) -> None:
         conn.commit()
         applied.add(1)
     pending = [(v, sql) for v, sql in sorted(MIGRATIONS) if v not in applied]
-    if pending:
+    if pending and not brand_new:   # une base qui vient d'être créée est vide : rien à protéger
         path = conn.execute("PRAGMA database_list").fetchone()[2]
-        _backup_before_migration(conn, path, pending[0][0])
+        _backup_before_migration(conn, path, f"migration-{pending[0][0]}")
     for version, sql in pending:
         try:
             conn.executescript(f"BEGIN;\n{sql}\nINSERT INTO schema_migrations(version) VALUES ({int(version)});\nCOMMIT;")

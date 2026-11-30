@@ -115,9 +115,13 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 | GET | `/api/history/orders?day=` | Détail des commandes d'un jour |
 | GET, POST, PATCH | `/api/menu/items`, `/api/menu/items/{id}` | Gérer le menu |
 | GET, POST | `/api/cards`, `/api/cards/{n}/qr.png` | Cartes QR du restaurant |
-| GET, POST | `/api/users`, `/api/users/{id}/deactivate`, `/reactivate`, `/password` | Comptes de l'équipe |
+| GET, POST | `/api/users`, `/api/users/{id}/deactivate`, `/reactivate` | Comptes de l'équipe (la création renvoie un mot de passe provisoire généré, une seule fois) |
+| POST | `/api/users/{id}/reset-password` | Nouveau mot de passe provisoire (oubli) : le compte devra le remplacer |
+| DELETE | `/api/users/{id}` | Supprimer un compte (définitif ; l'historique des encaissements est conservé) |
 
-**Plateforme** : `GET` et `POST /api/admin/restaurants`, `POST /api/admin/restaurants/{id}/suspend` et `/activate`.
+**Tous les rôles** : `POST /api/me/password` (changer SON mot de passe, à tout moment ; obligatoire tant que le mot de passe est provisoire). Un compte au mot de passe provisoire n'a accès à rien d'autre (`403 password_change_required`).
+
+**Plateforme** : `GET` et `POST /api/admin/restaurants`, `GET /api/admin/overview`, `GET /api/admin/restaurants/{id}`, `POST …/suspend`, `…/activate`, `…/subscription`, `…/patrons`, `POST /api/admin/users/{id}/reset-password` (patrons seulement), `GET` et `POST /api/admin/admins`, `DELETE /api/admin/users/{id}` (un patron), `DELETE /api/admin/admins/{id}`, `POST /api/admin/restaurants/{id}/delete` (suppression complète, voir `docs/securite.md`).
 
 **Pages** : `/admin`, `/r/{restaurant}/{cuisine|caisse|patron|historique|menu|cartes|comptes}`.
 

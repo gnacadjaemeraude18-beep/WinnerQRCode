@@ -86,6 +86,7 @@ l'application ne démarre pas. Elle refuse aussi de tourner sur une base plus r�
 | `MOBILE_MONEY_ENABLED` | Interrupteur général du paiement en ligne | `0` en `prod` |
 | `TZ_OFFSET_HOURS` | Décalage horaire pour « le jour » (Bénin = 1) | `1` |
 | `TRIAL_DAYS` | Durée de l'essai offert à un nouveau restaurant | `30` |
+| `TEMP_PASSWORD_DAYS` | Validité d'un mot de passe provisoire non encore remplacé | `7` |
 | `STALE_HOURS` | Délai avant suppression d'une commande jamais payée | `6` |
 
 ## 8. Limites à connaître
@@ -138,8 +139,12 @@ Il n'a jamais parlé au vrai service. Faites ceci avec un compte **de test** (sa
   redémarrez, détruisez l'ancienne.
 - **La clé de paiement d'un restaurant a fuité** : le patron la révoque chez son service de paiement, puis la
   remplace dans sa page Paiement en ligne.
-- **Un compte du personnel est compromis** : le patron change le mot de passe ou désactive le compte (les sessions
-  sont coupées aussitôt). Pour un patron : le propriétaire de la plateforme le fait depuis `/admin`.
+- **Un compte du personnel est compromis** : le patron génère un nouveau mot de passe provisoire (les sessions sont
+  coupées aussitôt et la personne doit en choisir un nouveau), ou désactive / supprime le compte. Pour un patron : le
+  propriétaire de la plateforme le fait depuis `/admin`.
+- **Un restaurant a été supprimé par erreur** : une copie de la base existe à côté du fichier, nommée
+  `winnerqr.db.avant-suppression-<adresse>-<date>`. Arrêtez l'application et restaurez cette copie (voir la section Sauvegardes).
+  Ces copies contiennent des données du restaurant : **supprimez-les** si le restaurant a demandé l'effacement de ses données.
 - **Un restaurant doit être coupé** : `/admin` → Gérer → Suspendre. Son équipe est déconnectée et ses clients bloqués.
 
 ## Liste de contrôle avant le premier vrai restaurant

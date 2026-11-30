@@ -158,21 +158,6 @@ def test_bad_password_and_lockout(app):
     assert c.post("/api/login", json={**bad, "password": PW}).status_code == 429
 
 
-def test_patron_manages_accounts_and_sessions_are_cut(app):
-    patron, awa = login(app, "mama", "patron"), login(app, "mama", "awa")
-    uid = next(u["id"] for u in patron.get("/api/users").json() if u["name"] == "awa")
-    assert awa.post(f"/api/users/{uid}/password", json={"password": "nouveau123"}).status_code == 403
-    assert patron.post(f"/api/users/{uid}/password", json={"password": "nouveau123"}).status_code == 200
-    assert awa.get("/api/me").status_code == 401
-    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "awa", "password": "nouveau123"}).status_code == 200
-    patron.post(f"/api/users/{uid}/deactivate")
-    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "awa", "password": "nouveau123"}).status_code == 401
-    assert patron.post(f"/api/users/{uid}/reactivate").status_code == 200
-    me_id = next(u["id"] for u in patron.get("/api/users").json() if u["name"] == "patron")
-    assert patron.post(f"/api/users/{me_id}/deactivate").status_code == 400
-    assert patron.post("/api/users", json={"name": "x1", "role": "admin", "password": PW}).status_code == 400
-
-
 def test_logout_ends_session(app):
     awa = login(app, "mama", "awa")
     assert awa.get("/api/me").json()["restaurant"]["slug"] == "mama"
@@ -213,7 +198,7 @@ def test_a_patron_cannot_touch_another_restaurants_accounts_or_menu(app):
     mama_awa = next(u["id"] for u in mama.get("/api/users").json() if u["name"] == "awa")
     assert {u["name"] for u in bobo.get("/api/users").json()} == {"patron", "awa", "chef", "koffi"}
     for path, body in ((f"/api/users/{mama_awa}/deactivate", {}), (f"/api/users/{mama_awa}/reactivate", {}),
-                       (f"/api/users/{mama_awa}/password", {"password": "pirate123"})):
+                       (f"/api/users/{mama_awa}/reset-password", {})):
         assert bobo.post(path, json=body).status_code == 404
     assert login(app, "mama", "awa").get("/api/me").status_code == 200  # rien n'a bougé
     mama_item = mama.get("/api/menu/items").json()[0]["id"]
@@ -256,21 +241,6 @@ def test_patron_edits_the_menu(app):
 
 
 # --- Plateforme (administrateur) ----------------------------------------------
-
-def test_admin_creates_a_restaurant_ready_to_use(app):
-    root = login(app, None, "root")
-    r = root.post("/api/admin/restaurants", json={"name": "Chez Ayaba", "slug": "chez-ayaba",
-                  "patron_name": "ayaba", "patron_password": PW, "cards": 5, "demo_menu": True})
-    assert r.status_code == 200 and r.json()["url"] == "/r/chez-ayaba/patron"
-    assert root.post("/api/admin/restaurants", json={"name": "Autre", "slug": "chez-ayaba",
-                     "patron_name": "x1", "patron_password": PW}).status_code == 409
-    ayaba = login(app, "chez-ayaba", "ayaba")
-    assert ayaba.get("/api/cards").json() == [1, 2, 3, 4, 5]
-    assert len(ayaba.get("/api/menu/items").json()) == 4
-    assert ayaba.get("/api/dashboard").json()["orders"] == 0  # restaurant neuf : aucune donnée des autres
-    assert root.post("/api/admin/restaurants", json={"name": "Mauvais", "slug": "Pas Valide!",
-                     "patron_name": "x1", "patron_password": PW}).status_code == 422
-
 
 def test_admin_and_restaurant_staff_are_separated(app):
     root, patron = login(app, None, "root"), login(app, "mama", "patron")
@@ -979,19 +949,6 @@ def test_owner_overview_shows_activity_and_subscriptions_but_never_money(app):
     assert not {"total", "revenue", "amount"} & set(json.dumps(rows).replace('"', " ").replace(":", " ").split())
 
 
-def test_owner_pages_and_routes_are_for_the_owner_only(app):
-    root, patron, awa = login(app, None, "root"), login(app, "mama", "patron"), login(app, "mama", "awa")
-    routes = [("get", "/api/admin/overview"), ("get", "/api/admin/restaurants/1"), ("get", "/api/admin/admins"),
-              ("post", "/api/admin/restaurants/1/subscription"), ("post", "/api/admin/users/1/password"),
-              ("post", "/api/admin/restaurants/1/patrons"), ("post", "/api/admin/admins"),
-              ("post", "/api/admin/me/password"), ("post", "/api/admin/admins/1/deactivate")]
-    for method, path in routes:
-        assert getattr(web(app), method)(path).status_code == 401, path
-        assert getattr(patron, method)(path).status_code == 403, path
-        assert getattr(awa, method)(path).status_code == 403, path
-    assert root.get("/api/admin/overview").status_code == 200
-
-
 def test_restaurant_detail_gives_team_and_patrons_without_any_money(app):
     root = login(app, None, "root")
     _paid_order(app, 2, 1, total=77777)
@@ -1029,65 +986,6 @@ def test_an_expired_subscription_blocks_nothing_by_itself(app):
     c = web(app)
     c.get("/c/tok-mama")
     assert order(c, "tok-mama") and login(app, "mama", "awa").get("/api/cashier/pending").status_code == 200   # la suspension reste un choix du propriétaire
-
-
-def test_owner_can_reset_a_patrons_password_but_not_other_staff(app):
-    root, old = login(app, None, "root"), login(app, "mama", "patron")
-    pid = root.get("/api/admin/restaurants/1").json()["patrons"][0]["id"]
-    assert root.post(f"/api/admin/users/{pid}/password", json={"password": "nouveaupass1"}).json() == {"ok": True}
-    assert old.get("/api/me").status_code == 401                                                # ses sessions sont coupées
-    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW}).status_code == 401
-    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "patron", "password": "nouveaupass1"}).status_code == 200
-    awa = next(u["id"] for u in login(app, "mama", "patron", "nouveaupass1").get("/api/users").json() if u["name"] == "awa")
-    assert root.post(f"/api/admin/users/{awa}/password", json={"password": "pirate12345"}).status_code == 404   # pas un caissier
-    admin_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
-    assert root.post(f"/api/admin/users/{admin_id}/password", json={"password": "pirate12345"}).status_code == 404  # ni un administrateur
-    assert root.post(f"/api/admin/users/{pid}/password", json={"password": "court"}).status_code == 422
-    assert root.post("/api/admin/users/99999/password", json={"password": "nouveaupass1"}).status_code == 404
-
-
-def test_owner_can_add_a_patron_when_none_is_left(app):
-    root = login(app, None, "root")
-    mama = login(app, "mama", "patron")
-    mama_patron = next(u["id"] for u in mama.get("/api/users").json() if u["name"] == "patron")
-    root.post("/api/admin/users/" + str(mama_patron) + "/password", json={"password": "nouveaupass1"})
-    r = root.post("/api/admin/restaurants/1/patrons", json={"name": "relais", "role": "patron", "password": "autrepass123"})
-    assert r.status_code == 200 and r.json()["role"] == "patron"                              # le rôle envoyé est ignoré : toujours patron
-    assert login(app, "mama", "relais", "autrepass123").get("/api/dashboard").status_code == 200
-    assert root.post("/api/admin/restaurants/1/patrons", json={"name": "relais", "role": "patron", "password": PW}).status_code == 409
-    assert root.post("/api/admin/restaurants/999/patrons", json={"name": "zz", "role": "patron", "password": PW}).status_code == 404
-    assert {p["name"] for p in root.get("/api/admin/restaurants/1").json()["patrons"]} == {"patron", "relais"}
-
-
-def test_owner_manages_other_administrators(app):
-    root = login(app, None, "root")
-    assert root.post("/api/admin/admins", json={"name": "adjoint", "password": "court"}).status_code == 422       # 8 caractères minimum
-    new = root.post("/api/admin/admins", json={"name": "adjoint", "password": "motdepasse-adjoint"}).json()
-    assert root.post("/api/admin/admins", json={"name": "adjoint", "password": "motdepasse-adjoint"}).status_code == 409
-    adj = login(app, None, "adjoint", "motdepasse-adjoint")
-    assert adj.get("/api/admin/overview").status_code == 200 and adj.get("/api/kitchen").status_code == 403    # admin, jamais un restaurant
-    assert {a["name"] for a in root.get("/api/admin/admins").json()} == {"root", "adjoint"}
-    assert root.post(f"/api/admin/admins/{new['id']}/deactivate").status_code == 200
-    assert adj.get("/api/me").status_code == 401                                                             # coupé aussitôt
-    assert web(app).post("/api/login", json={"restaurant": None, "name": "adjoint", "password": "motdepasse-adjoint"}).status_code == 401
-    assert root.post(f"/api/admin/admins/{new['id']}/reactivate").status_code == 200
-    assert login(app, None, "adjoint", "motdepasse-adjoint").get("/api/me").status_code == 200
-    my_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
-    assert root.post(f"/api/admin/admins/{my_id}/deactivate").status_code == 400                             # pas soi-même
-    patron_id = next(u["id"] for u in login(app, "mama", "patron").get("/api/users").json() if u["name"] == "patron")
-    assert root.post(f"/api/admin/admins/{patron_id}/deactivate").status_code == 404                         # pas un patron par ce chemin
-
-
-def test_owner_changes_own_password(app):
-    root, other_device = login(app, None, "root"), login(app, None, "root")
-    bad = root.post("/api/admin/me/password", json={"current_password": "faux-mot-de-passe", "new_password": "nouveau-mdp-123"})
-    assert bad.status_code == 400 and "actuel" in bad.json()["detail"]
-    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "court"}).status_code == 422
-    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "nouveau-mdp-123"}).json() == {"ok": True}
-    assert root.get("/api/me").status_code == 200                                                            # cette session continue
-    assert other_device.get("/api/me").status_code == 401                                                    # les autres appareils sont coupés
-    assert web(app).post("/api/login", json={"restaurant": None, "name": "root", "password": PW}).status_code == 401
-    assert login(app, None, "root", "nouveau-mdp-123").get("/api/me").status_code == 200
 
 
 # --- Sécurité ---------------------------------------------------------------------------------------
@@ -1164,22 +1062,6 @@ def test_oversized_requests_are_refused_before_being_read(app):
     assert patron.post("/api/restaurant/logo", content=b"0" * 6_100_000).status_code == 413
     assert _upload(patron, "/api/restaurant/logo", b"0" * 5_500_000).status_code == 400    # sous le plafond des images : lu puis refusé comme image
     assert c.post("/api/payments/webhook", content=b"x" * 200_000).status_code in (401, 413)
-
-
-def test_weak_passwords_are_refused_everywhere_they_can_be_set(app):
-    root, patron = login(app, None, "root"), login(app, "mama", "patron")
-    pid = root.get("/api/admin/restaurants/1").json()["patrons"][0]["id"]
-    cases = [("court", 422), ("12345678", 400), ("password", 400), ("aaaaaaaaaa", 400), ("nouveaumdp", 200)]
-    for pw, expected in cases[:-1]:
-        assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": pw}).status_code == expected, pw
-        assert root.post(f"/api/admin/users/{pid}/password", json={"password": pw}).status_code == expected, pw
-        assert root.post("/api/admin/admins", json={"name": "adm", "password": pw}).status_code == expected, pw
-        assert root.post("/api/admin/restaurants", json={"name": "Resto", "slug": "resto-test", "patron_name": "pp", "patron_password": pw}).status_code == expected, pw
-    assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": "emp"}).status_code == 422
-    assert patron.post("/api/users", json={"name": "employe-test", "role": "caissier", "password": "Employe-Test"}).status_code == 400   # = son nom
-    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "azertyuiop"}).status_code == 400
-    assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": "Un-Bon-Mot-2-Passe"}).status_code == 200
-    assert login(app, "mama", "patron").get("/api/me").status_code == 200                  # les refus n'ont rien cassé
 
 
 def test_one_address_cannot_try_thousands_of_passwords(app):
@@ -1571,15 +1453,17 @@ def test_payment_page_is_served(app):
 
 # --- Mise en ligne : migrations, sauvegardes, contrôle de santé, fichiers de déploiement -----------------
 
-def test_a_new_database_starts_at_version_1_and_reopening_changes_nothing(tmp_path):
+def test_a_new_database_is_up_to_date_and_reopening_changes_nothing(tmp_path):
     from app.db import connect, init_db, schema_version
     path = str(tmp_path / "n.db")
     db = connect(path)
     init_db(db)
     db.execute("INSERT INTO restaurants(slug, name) VALUES ('a', 'A')"); db.commit()
-    assert schema_version(db) == 1
+    from app.db import MIGRATIONS
+    last = max(v for v, _ in MIGRATIONS)
+    assert schema_version(db) == last                                                                # 1 : schéma de base, puis chaque migration
     init_db(connect(path))
-    assert schema_version(db) == 1 and db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0] == 1
+    assert schema_version(db) == last and db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0] == 1
 
 
 def test_future_migrations_apply_once_in_order_after_a_safety_backup(tmp_path, monkeypatch):
@@ -1589,14 +1473,16 @@ def test_future_migrations_apply_once_in_order_after_a_safety_backup(tmp_path, m
     d = dbmod.connect(path)
     dbmod.init_db(d)
     d.execute("INSERT INTO restaurants(slug, name) VALUES ('mama', 'Mama')"); d.commit()
-    monkeypatch.setattr(dbmod, "MIGRATIONS", [(3, "CREATE TABLE extra (x INTEGER);"), (2, "ALTER TABLE restaurants ADD COLUMN phone TEXT;")])
+    real = list(dbmod.MIGRATIONS)
+    n = max(v for v, _ in real)                                                                     # dernière migration réelle
+    monkeypatch.setattr(dbmod, "MIGRATIONS", real + [(n + 2, "CREATE TABLE extra (x INTEGER);"), (n + 1, "ALTER TABLE restaurants ADD COLUMN phone TEXT;")])
     dbmod.init_db(dbmod.connect(path))
     d2 = dbmod.connect(path)
-    assert dbmod.schema_version(d2) == 3
-    assert [r[0] for r in d2.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
+    assert dbmod.schema_version(d2) == n + 2
+    assert [r[0] for r in d2.execute("SELECT version FROM schema_migrations ORDER BY version")] == list(range(1, n + 3))
     assert d2.execute("SELECT slug, phone FROM restaurants").fetchone()[:] == ("mama", None)      # les données sont intactes
     assert d2.execute("SELECT COUNT(*) FROM extra").fetchone()[0] == 0
-    copies = glob.glob(path + ".avant-migration-2-*")
+    copies = glob.glob(path + f".avant-migration-{n + 1}-*")
     assert len(copies) == 1 and sqlite3.connect(copies[0]).execute("SELECT slug FROM restaurants").fetchone()[0] == "mama"
     dbmod.init_db(dbmod.connect(path))                                                              # une seconde ouverture ne rejoue rien
     assert len(glob.glob(path + ".avant-migration-*")) == 1
@@ -1608,14 +1494,16 @@ def test_a_failing_migration_leaves_the_database_untouched(tmp_path, monkeypatch
     d = dbmod.connect(path)
     dbmod.init_db(d)
     d.execute("INSERT INTO restaurants(slug, name) VALUES ('mama', 'Mama')"); d.commit()
-    monkeypatch.setattr(dbmod, "MIGRATIONS", [(2, "ALTER TABLE restaurants ADD COLUMN moitie TEXT;\nINSERT INTO table_qui_nexiste_pas VALUES (1);")])
+    real = list(dbmod.MIGRATIONS)
+    n = max(v for v, _ in real)
+    monkeypatch.setattr(dbmod, "MIGRATIONS", real + [(n + 1, "ALTER TABLE restaurants ADD COLUMN moitie TEXT;\nINSERT INTO table_qui_nexiste_pas VALUES (1);")])
     with pytest.raises(dbmod.MigrationError, match="base inchangée"):
         dbmod.init_db(dbmod.connect(path))
     d2 = dbmod.connect(path)
-    assert dbmod.schema_version(d2) == 1
+    assert dbmod.schema_version(d2) == n
     assert "moitie" not in [r[1] for r in d2.execute("PRAGMA table_info(restaurants)")]               # tout ou rien : pas de demi-migration
     assert d2.execute("SELECT slug FROM restaurants").fetchone()[0] == "mama"
-    monkeypatch.setattr(dbmod, "MIGRATIONS", [])
+    monkeypatch.setattr(dbmod, "MIGRATIONS", real)
     dbmod.init_db(dbmod.connect(path))                                                              # et la base reste utilisable
 
 
@@ -1645,7 +1533,7 @@ def test_health_check_reports_ok_and_never_leaks_details(app):
     from app import __version__
     from app.db import connect
     r = web(app).get("/healthz")
-    assert r.status_code == 200 and r.json() == {"status": "ok", "version": __version__, "schema": 1}
+    assert r.status_code == 200 and r.json() == {"status": "ok", "version": __version__, "schema": max(v for v, _ in __import__("app.db", fromlist=["MIGRATIONS"]).MIGRATIONS)}
     db = connect(app.state.db_path)
     db.execute("DROP TABLE schema_migrations"); db.commit()
     quiet = TestClient(app, base_url="http://testserver", raise_server_exceptions=False)
@@ -1814,3 +1702,358 @@ def test_fedapay_key_check_tries_both_list_addresses_and_only_a_401_403_is_final
     assert seen == ["/v1/transactions"]                                                             # un refus est définitif : on ne cherche pas plus loin
     st = _feda(lambda r: httpx.Response(200, json={"v1/transaction": {"id": 1, "status": "approved", "amount": 100}})).fetch_status("k", "1")
     assert st.currency == "" and st.state == "paid" and st.detail == "approved"                      # devise absente : lue comme « non précisée »
+
+
+# --- Mots de passe : personne ne connaît celui d'un autre ----------------------------------------------
+
+import re as _re
+
+TEMP_FORMAT = r"^{who}-{role}-[A-HJ-KM-NP-Z2-9]{{4}}-[A-HJ-KM-NP-Z2-9]{{4}}$"   # nom - poste - 8 caractères au hasard
+NEW_PW = "Mon-Nouveau-Mdp-1"
+
+
+def _create(patron, name, role):
+    r = patron.post("/api/users", json={"name": name, "role": role})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _first_login(app, restaurant, name, temp, new_pw=NEW_PW):
+    c = web(app)
+    r = c.post("/api/login", json={"restaurant": restaurant, "name": name, "password": temp})
+    assert r.status_code == 200 and r.json()["must_change_password"] is True, r.text
+    assert c.post("/api/me/password", json={"current_password": temp, "new_password": new_pw}).status_code == 200
+    return c
+
+
+def _state(patron, name):
+    return next(u for u in patron.get("/api/users").json() if u["name"] == name)
+
+
+def test_the_system_generates_the_temporary_password_from_name_role_and_8_random_characters(app):
+    from app.db import connect
+    patron = login(app, "mama", "patron")
+    a = _create(patron, "Éléonore", "caissier")
+    assert _re.match(TEMP_FORMAT.format(who="Eleonore", role="Caissier"), a["temporary_password"]), a["temporary_password"]
+    assert a["expires_in_days"] == 7 and "password" not in a
+    assert _re.match(TEMP_FORMAT.format(who="Koffi", role="Cuisine"), _create(patron, "koffi", "cuisine")["temporary_password"])
+    assert _re.match(TEMP_FORMAT.format(who="Compte", role="Patron"), _create(patron, "日本人", "patron")["temporary_password"])   # nom sans lettres latines
+    again = {_create(patron, f"emp{i}", "caissier")["temporary_password"] for i in range(30)}
+    assert len(again) == 30                                                                       # la partie aléatoire change à chaque fois
+    db = connect(app.state.db_path)
+    hashes = " ".join(r[0] + r[1] for r in db.execute("SELECT pw_salt, pw_hash FROM users"))
+    assert a["temporary_password"] not in hashes and "Eleonore-Caissier" not in hashes             # jamais gardé en clair
+    listing = json.dumps(patron.get("/api/users").json())
+    assert "temporary" not in listing and a["temporary_password"] not in listing                   # impossible à relire ensuite
+    # le créateur ne CHOISIT rien : un mot de passe envoyé est ignoré
+    r = patron.post("/api/users", json={"name": "choisi", "role": "cuisine", "password": "Choisi-Par-Le-Patron-1"}).json()
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "choisi", "password": "Choisi-Par-Le-Patron-1"}).status_code == 401
+    assert patron.post("/api/users", json={"name": "x1", "role": "pirate"}).status_code == 400
+    dup = patron.post("/api/users", json={"name": "awa", "role": "caissier"})
+    assert dup.status_code == 409 and "temporary" not in dup.text
+
+
+def test_first_login_forces_a_new_password_and_everything_else_stays_closed_until_then(app):
+    patron = login(app, "mama", "patron")
+    temp = _create(patron, "nadia", "caissier")["temporary_password"]
+    second_device = web(app)
+    second_device.post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp})
+    c = web(app)
+    r = c.post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp})
+    assert r.json() == {"name": "nadia", "role": "caissier", "must_change_password": True}
+    for path in ("/api/cashier/pending", "/api/dashboard", "/api/menu/items", "/api/restaurant", "/api/history?start=2026-01-01&end=2026-01-02"):
+        g = c.get(path)
+        assert g.status_code == 403 and g.json()["detail"] == "password_change_required", path          # tout est fermé
+    assert c.post("/api/cashier/1/receive").status_code == 403 and c.post("/api/orders/1/cancel").status_code in (400, 404)
+    assert c.get("/api/me").json()["must_change_password"] is True                                       # sauf savoir où on en est…
+    change = lambda cur, new: c.post("/api/me/password", json={"current_password": cur, "new_password": new})
+    assert change("pas-le-bon", NEW_PW).status_code == 400                                               # …et changer son mot de passe
+    assert change(temp, temp).status_code == 400 and "différent" in change(temp, temp).json()["detail"]
+    assert change(temp, "12345678").status_code == 400 and change(temp, "Nadia").status_code == 422     # courant, ou trop court
+
+
+def test_after_the_first_change_the_account_is_normal_and_the_temporary_password_is_dead(app):
+    patron = login(app, "mama", "patron")
+    temp = _create(patron, "nadia", "caissier")["temporary_password"]
+    assert _state(patron, "nadia")["state"] == "jamais_connecte" and _state(patron, "nadia")["last_login_at"] is None
+    other = web(app)
+    other.post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp})          # un 2e appareil, avec le provisoire
+    assert _state(patron, "nadia")["state"] == "a_changer"                                              # connectée, mais pas encore son vrai mot de passe
+    c = web(app)
+    c.post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp})
+    assert c.post("/api/me/password", json={"current_password": temp, "new_password": NEW_PW}).status_code == 200
+    assert c.get("/api/me").json()["must_change_password"] is False
+    assert c.get("/api/cashier/pending").status_code == 200                                             # accès normal
+    assert other.get("/api/me").status_code == 401                                                      # les autres appareils sont coupés
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp}).status_code == 401
+    ok = web(app).post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": NEW_PW})
+    assert ok.status_code == 200 and ok.json()["must_change_password"] is False
+    st = _state(patron, "nadia")
+    assert st["state"] == "actif" and st["last_login_at"] is not None
+
+
+def test_nobody_else_can_use_a_temporary_password_after_the_person_has_changed_it(app):
+    patron = login(app, "mama", "patron")
+    created = _create(patron, "nadia", "caissier")
+    _first_login(app, "mama", "nadia", created["temporary_password"])
+    # le patron, qui connaissait le provisoire, ne peut plus entrer
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": created["temporary_password"]}).status_code == 401
+    assert patron.get("/api/me").status_code == 200                                                    # le patron, lui, n'a rien perdu
+
+
+def test_a_temporary_password_expires_and_is_shortened_once_used(app):
+    from app.db import connect
+    db = connect(app.state.db_path)
+    patron = login(app, "mama", "patron")
+    temp = _create(patron, "nadia", "caissier")["temporary_password"]
+    db.execute("UPDATE users SET temp_expires_at = datetime('now', '-1 minutes') WHERE name = 'nadia'"); db.commit()
+    assert _state(patron, "nadia")["state"] == "provisoire_expire"
+    r = web(app).post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": temp})
+    assert r.status_code == 401 and "expiré" in r.json()["detail"]
+    # un nouveau provisoire repart à zéro
+    uid = _state(patron, "nadia")["id"]
+    new_temp = patron.post(f"/api/users/{uid}/reset-password").json()["temporary_password"]
+    assert db.execute("SELECT temp_expires_at > datetime('now', '+6 days') FROM users WHERE id = ?", (uid,)).fetchone()[0] == 1
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "nadia", "password": new_temp}).status_code == 200
+    soon = db.execute("SELECT temp_expires_at <= datetime('now', '+61 minutes') FROM users WHERE id = ?", (uid,)).fetchone()[0]
+    assert soon == 1                                                                                   # utilisé : il ne reste qu'une heure pour choisir le vrai
+
+
+def test_everyone_changes_their_own_password_at_any_time(app):
+    for restaurant, name in (("mama", "awa"), ("mama", "chef"), ("mama", "patron"), (None, "root")):
+        c = login(app, restaurant, name)
+        other_device = login(app, restaurant, name)
+        assert c.post("/api/me/password", json={"current_password": "faux", "new_password": NEW_PW}).status_code == 400
+        assert c.post("/api/me/password", json={"current_password": PW, "new_password": PW}).status_code == 400   # identique
+        assert c.post("/api/me/password", json={"current_password": PW, "new_password": "azertyuiop"}).status_code == 400
+        assert c.post("/api/me/password", json={"current_password": PW, "new_password": "court"}).status_code == 422
+        assert c.post("/api/me/password", json={"current_password": PW, "new_password": NEW_PW}).status_code == 200
+        assert c.get("/api/me").status_code == 200 and other_device.get("/api/me").status_code == 401     # ici oui, ailleurs non
+        assert web(app).post("/api/login", json={"restaurant": restaurant, "name": name, "password": PW}).status_code == 401
+        assert web(app).post("/api/login", json={"restaurant": restaurant, "name": name, "password": NEW_PW}).status_code == 200
+    assert web(app).post("/api/me/password", json={"current_password": PW, "new_password": NEW_PW}).status_code == 401   # il faut être connecté
+
+
+def test_guessing_the_current_password_through_the_change_form_is_blocked(app):
+    c = login(app, "mama", "awa")
+    for _ in range(5):
+        assert c.post("/api/me/password", json={"current_password": "faux-mot-de-passe", "new_password": NEW_PW}).status_code == 400
+    r = c.post("/api/me/password", json={"current_password": PW, "new_password": NEW_PW})
+    assert r.status_code == 429                                                                          # même le bon, pendant quelques minutes
+
+
+def test_a_patron_reset_gives_a_new_temporary_password_and_forces_a_new_change(app):
+    patron = login(app, "mama", "patron")
+    awa = login(app, "mama", "awa")
+    uid = _state(patron, "awa")["id"]
+    r = patron.post(f"/api/users/{uid}/reset-password").json()
+    assert _re.match(TEMP_FORMAT.format(who="Awa", role="Caissier"), r["temporary_password"]) and r["expires_in_days"] == 7
+    assert awa.get("/api/me").status_code == 401                                                        # sa session est coupée
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "awa", "password": PW}).status_code == 401   # l'ancien aussi
+    c = web(app)
+    assert c.post("/api/login", json={"restaurant": "mama", "name": "awa", "password": r["temporary_password"]}).json()["must_change_password"] is True
+    assert c.get("/api/cashier/pending").status_code == 403
+    assert patron.post(f"/api/users/{_state(patron, 'patron')['id']}/reset-password").status_code == 400   # pas pour soi-même
+    assert login(app, "bobo", "patron").post(f"/api/users/{uid}/reset-password").status_code == 404        # pas un autre restaurant
+    assert login(app, "mama", "chef").post(f"/api/users/{uid}/reset-password").status_code == 403          # ni un employé
+    assert web(app).post(f"/api/users/{uid}/reset-password").status_code == 401
+    assert patron.post("/api/users/99999/reset-password").status_code == 404
+
+
+def test_the_owner_never_chooses_a_patrons_password(app):
+    root = login(app, None, "root")
+    made = root.post("/api/admin/restaurants", json={"name": "Chez Ayaba", "slug": "chez-ayaba", "patron_name": "ayaba",
+                                                    "patron_password": "Choisi-Par-Le-Proprietaire-1", "cards": 3}).json()
+    assert _re.match(TEMP_FORMAT.format(who="Ayaba", role="Patron"), made["temporary_password"]) and made["expires_in_days"] == 7
+    assert web(app).post("/api/login", json={"restaurant": "chez-ayaba", "name": "ayaba", "password": "Choisi-Par-Le-Proprietaire-1"}).status_code == 401
+    c = web(app)
+    assert c.post("/api/login", json={"restaurant": "chez-ayaba", "name": "ayaba", "password": made["temporary_password"]}).json()["must_change_password"] is True
+    assert c.get("/api/dashboard").status_code == 403 and c.get("/api/cards").status_code == 403         # rien avant d'avoir choisi le sien
+    assert c.post("/api/me/password", json={"current_password": made["temporary_password"], "new_password": NEW_PW}).status_code == 200
+    assert c.get("/api/cards").json() == [1, 2, 3]
+    detail = root.get("/api/admin/restaurants/" + str(made["id"])).json()
+    assert detail["patrons"][0]["state"] == "actif" and made["temporary_password"] not in json.dumps(detail)
+    pid = detail["patrons"][0]["id"]
+    # mot de passe oublié : un nouveau provisoire, le propriétaire ne connaît jamais le vrai
+    again = root.post(f"/api/admin/users/{pid}/reset-password").json()
+    assert _re.match(TEMP_FORMAT.format(who="Ayaba", role="Patron"), again["temporary_password"])
+    assert c.get("/api/me").status_code == 401                                                           # session du patron coupée
+    assert root.get("/api/admin/restaurants/" + str(made["id"])).json()["patrons"][0]["state"] == "jamais_connecte"
+    awa_id = next(u["id"] for u in login(app, "mama", "patron").get("/api/users").json() if u["name"] == "awa")
+    assert root.post(f"/api/admin/users/{awa_id}/reset-password").status_code == 404                     # pas un employé
+    root_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
+    assert root.post(f"/api/admin/users/{root_id}/reset-password").status_code == 404                    # ni un administrateur
+    # un patron ajouté : provisoire généré, nom seulement
+    p2 = root.post(f"/api/admin/restaurants/{made['id']}/patrons", json={"name": "relais", "role": "patron", "password": "ignoré-ignoré-1"}).json()
+    assert _re.match(TEMP_FORMAT.format(who="Relais", role="Patron"), p2["temporary_password"])
+    assert root.post(f"/api/admin/restaurants/{made['id']}/patrons", json={"name": "relais"}).status_code == 409
+
+
+def test_a_new_administrator_must_choose_their_own_password_before_doing_anything(app):
+    root = login(app, None, "root")
+    made = root.post("/api/admin/admins", json={"name": "adjoint", "password": "Choisi-Par-Moi-12"}).json()
+    assert _re.match(TEMP_FORMAT.format(who="Adjoint", role="Admin"), made["temporary_password"])
+    assert web(app).post("/api/login", json={"restaurant": None, "name": "adjoint", "password": "Choisi-Par-Moi-12"}).status_code == 401
+    c = web(app)
+    assert c.post("/api/login", json={"restaurant": None, "name": "adjoint", "password": made["temporary_password"]}).json()["must_change_password"] is True
+    assert c.get("/api/admin/overview").status_code == 403 and c.get("/api/admin/admins").status_code == 403
+    assert c.post("/api/me/password", json={"current_password": made["temporary_password"], "new_password": NEW_PW}).status_code == 200
+    assert c.get("/api/admin/overview").status_code == 200
+    assert next(a for a in root.get("/api/admin/admins").json() if a["name"] == "adjoint")["state"] == "actif"
+    assert root.post("/api/admin/admins", json={"name": "adjoint"}).status_code == 409
+
+
+def test_every_owner_route_is_closed_to_restaurants_and_to_anonymous_visitors(app):
+    patron, awa = login(app, "mama", "patron"), login(app, "mama", "awa")
+    routes = [("get", "/api/admin/overview"), ("get", "/api/admin/restaurants/1"), ("get", "/api/admin/admins"),
+              ("post", "/api/admin/restaurants/1/subscription"), ("post", "/api/admin/users/1/reset-password"),
+              ("post", "/api/admin/restaurants/1/patrons"), ("post", "/api/admin/admins"),
+              ("post", "/api/admin/admins/1/deactivate"), ("delete", "/api/admin/users/1"), ("delete", "/api/admin/admins/1"),
+              ("post", "/api/admin/restaurants/1/delete")]
+    for method, path in routes:
+        assert getattr(web(app), method)(path).status_code == 401, path
+        assert getattr(patron, method)(path).status_code == 403, path
+        assert getattr(awa, method)(path).status_code == 403, path
+    assert login(app, None, "root").get("/api/admin/overview").status_code == 200
+
+
+def test_the_first_administrator_created_from_the_command_line_is_not_forced_to_change(tmp_path):
+    import subprocess, sys
+    db = str(tmp_path / "cli.db")
+    root = __import__("pathlib").Path(__file__).resolve().parent.parent
+    run = subprocess.run([sys.executable, "-m", "tools.create_admin", "moi", "Un-Bon-Mot-2-Passe"], cwd=root,
+                         env={**__import__("os").environ, "DB_PATH": db}, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    app2 = create_app(db)
+    c = TestClient(app2, base_url="http://testserver")
+    assert c.post("/api/login", json={"restaurant": None, "name": "moi", "password": "Un-Bon-Mot-2-Passe"}).json()["must_change_password"] is False
+    assert c.get("/api/admin/overview").status_code == 200                                               # c'est la personne elle-même : pas de provisoire
+
+
+# --- Suppressions --------------------------------------------------------------------------------------
+
+def _cash_order(app, token="tok-mama", cashier=None):
+    oid = order(web(app), token, {"lines": [{"item_id": 1, "qty": 2}]})
+    assert cash(cashier, oid).status_code == 200
+    return oid
+
+
+def test_a_patron_deletes_an_account_that_never_handled_money(app):
+    from app.db import connect
+    patron = login(app, "mama", "patron")
+    created = _create(patron, "stagiaire", "caissier")
+    first = _first_login(app, "mama", "stagiaire", created["temporary_password"])
+    uid = _state(patron, "stagiaire")["id"]
+    assert patron.delete(f"/api/users/{uid}").json() == {"ok": True, "history_kept": False}
+    assert first.get("/api/me").status_code == 401                                                       # déconnecté aussitôt
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "stagiaire", "password": NEW_PW}).status_code == 401
+    assert "stagiaire" not in [u["name"] for u in patron.get("/api/users").json()]
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM users WHERE name = 'stagiaire'").fetchone()[0] == 0   # plus aucune trace
+    assert _create(patron, "stagiaire", "cuisine")["temporary_password"]                                # le nom est réutilisable
+
+
+def test_deleting_an_account_that_took_cash_keeps_the_name_in_the_history_only(app):
+    patron, awa = login(app, "mama", "patron"), login(app, "mama", "awa")
+    oid = _cash_order(app, cashier=awa)
+    uid = _state(patron, "awa")["id"]
+    assert patron.delete(f"/api/users/{uid}").json() == {"ok": True, "history_kept": True}
+    assert awa.get("/api/me").status_code == 401 and web(app).post("/api/login", json={"restaurant": "mama", "name": "awa", "password": PW}).status_code == 401
+    assert "awa" not in [u["name"] for u in patron.get("/api/users").json()] and not any("supprimé" in u["name"] for u in patron.get("/api/users").json())
+    d = patron.get("/api/dashboard").json()
+    assert d["cash_by_cashier"] == [{"name": "awa (supprimé)", "orders": 1, "total": 7000}]              # on sait toujours qui a pris l'argent
+    day = _day(0)
+    assert patron.get("/api/history/orders", params={"day": day}).json()[0]["cashier"] == "awa (supprimé)"
+    new = _create(patron, "awa", "caissier")                                                             # une nouvelle « awa » : jamais confondue avec l'ancienne
+    new_awa = _first_login(app, "mama", "awa", new["temporary_password"])
+    assert cash(new_awa, order(web(app), "tok-mama")).status_code == 200
+    assert {x["name"] for x in patron.get("/api/dashboard").json()["cash_by_cashier"]} == {"awa (supprimé)", "awa"}
+    assert patron.delete(f"/api/users/{_state(patron, 'awa')['id']}").json()["history_kept"] is True
+    assert {x["name"] for x in patron.get("/api/dashboard").json()["cash_by_cashier"]} == {"awa (supprimé)", f"awa (supprimé {_state_deleted_id(app, 'awa')})"}
+
+
+def _state_deleted_id(app, base):
+    from app.db import connect
+    return connect(app.state.db_path).execute("SELECT id FROM users WHERE name LIKE ? AND name != ? ORDER BY id DESC", (f"{base} (supprimé %", f"{base} (supprimé)")).fetchone()[0]
+
+
+def test_a_deleted_cashiers_waiting_customer_is_not_lost(app):
+    patron, awa, koffi = login(app, "bobo", "patron"), login(app, "bobo", "awa"), login(app, "bobo", "koffi")
+    c = web(app)
+    oid = order(c, "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})
+    code = awa.post(f"/api/cashier/{oid}/receive").json()["code"]                                       # argent pris, code pas encore tapé
+    patron.delete(f"/api/users/{_state(patron, 'awa')['id']}")
+    row = koffi.get("/api/cashier/pending").json()[0]
+    assert row["received_by"] == "awa (supprimé)" and row["code"] == code                                # la commande reste utilisable
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code}).status_code == 200            # le client peut valider
+
+
+def test_account_deletion_rules(app):
+    patron, awa, bobo = login(app, "mama", "patron"), login(app, "mama", "awa"), login(app, "bobo", "patron")
+    me_id, awa_id = _state(patron, "patron")["id"], _state(patron, "awa")["id"]
+    assert patron.delete(f"/api/users/{me_id}").status_code == 400                                       # pas soi-même
+    assert awa.delete(f"/api/users/{awa_id}").status_code == 403 and web(app).delete(f"/api/users/{awa_id}").status_code == 401
+    assert bobo.delete(f"/api/users/{awa_id}").status_code == 404                                        # pas un autre restaurant
+    assert patron.delete("/api/users/99999").status_code == 404
+    assert awa.get("/api/me").status_code == 200                                                         # rien n'a été supprimé
+    second = _create(patron, "adjoint", "patron")                                                        # un collègue patron peut être supprimé
+    assert patron.delete(f"/api/users/{_state(patron, 'adjoint')['id']}").json()["ok"] is True
+    assert patron.delete(f"/api/users/{awa_id}").status_code == 200 and patron.delete(f"/api/users/{awa_id}").status_code == 404   # une seule fois
+
+
+def test_the_owner_deletes_patrons_and_other_administrators(app):
+    root = login(app, None, "root")
+    pid = next(p["id"] for p in root.get("/api/admin/restaurants/1").json()["patrons"])
+    patron = login(app, "mama", "patron")
+    assert root.delete(f"/api/admin/users/{pid}").json() == {"ok": True, "history_kept": False}
+    assert patron.get("/api/me").status_code == 401
+    assert root.get("/api/admin/restaurants/1").json()["patrons"] == []                                  # le restaurant peut recevoir un nouveau patron
+    adj = root.post("/api/admin/admins", json={"name": "adjoint"}).json()
+    my_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
+    assert root.delete(f"/api/admin/admins/{my_id}").status_code == 400                                  # pas soi-même
+    assert root.delete(f"/api/admin/users/{adj['id']}").status_code == 404                               # un administrateur n'est pas un patron
+    assert root.delete(f"/api/admin/admins/{pid}").status_code == 404                                    # ni l'inverse
+    assert root.delete(f"/api/admin/admins/{adj['id']}").json()["ok"] is True
+    assert {a["name"] for a in root.get("/api/admin/admins").json()} == {"root"}
+    assert web(app).post("/api/login", json={"restaurant": None, "name": "adjoint", "password": adj["temporary_password"]}).status_code == 401
+
+
+def test_deleting_a_restaurant_is_guarded_backed_up_and_complete(app, fake):
+    import glob, sqlite3
+    from app.db import connect
+    root, awa, patron = login(app, None, "root"), login(app, "mama", "awa"), login(app, "mama", "patron")
+    _cash_order(app, cashier=awa)
+    bobo_awa = login(app, "bobo", "awa")
+    bobo_order = order(web(app), "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})
+    assert cash(bobo_awa, bobo_order).status_code == 200
+    _enable_online_payment(patron)
+    mama = 1
+    deny = lambda body, status, text: (lambda r: (r.status_code == status and text in r.json()["detail"]))(root.post(f"/api/admin/restaurants/{mama}/delete", json=body))
+    assert deny({"confirm": "mama"}, 400, "Suspendez d'abord")                                            # d'abord suspendre
+    root.post(f"/api/admin/restaurants/{mama}/suspend")
+    assert deny({"confirm": "MAMA"}, 400, "tapez exactement") and deny({"confirm": ""}, 400, "tapez exactement")   # adresse retapée à la main
+    assert root.post("/api/admin/restaurants/999/delete", json={"confirm": "x"}).status_code == 404
+    for who in (patron, awa, web(app)):
+        assert who.post(f"/api/admin/restaurants/{mama}/delete", json={"confirm": "mama"}).status_code in (401, 403)
+    db = connect(app.state.db_path)
+    db.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, amount, status) VALUES (1, 1, 'fake', 'orphan1', 7000, 'paid_orphan')"); db.commit()
+    assert deny({"confirm": "mama"}, 400, "paiements en ligne")                                           # de l'argent à rembourser : refusé
+    db.execute("UPDATE payments SET status = 'paid'"); db.commit()
+    result = root.post(f"/api/admin/restaurants/{mama}/delete", json={"confirm": "mama"}).json()
+    assert result["ok"] is True and result["backup"].startswith("t.db.avant-suppression-mama-")
+    copy = glob.glob(app.state.db_path + ".avant-suppression-mama-*")
+    assert len(copy) == 1 and sqlite3.connect(copy[0]).execute("SELECT slug FROM restaurants WHERE id = 1").fetchone()[0] == "mama"   # de quoi revenir en arrière
+    assert sqlite3.connect(copy[0]).execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = 1").fetchone()[0] >= 1
+    # plus rien de ce restaurant, nulle part
+    for table in ("users", "cards", "menu_items", "categories", "orders", "payments", "payment_settings"):
+        assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE restaurant_id = 1").fetchone()[0] == 0, table
+    assert db.execute("SELECT COUNT(*) FROM restaurants WHERE id = 1").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM order_items WHERE order_id NOT IN (SELECT id FROM orders)").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM sessions WHERE user_id NOT IN (SELECT id FROM users)").fetchone()[0] == 0
+    assert patron.get("/api/me").status_code == 401 and awa.get("/api/me").status_code == 401
+    assert web(app).get("/c/tok-mama").status_code == 404                                                # ses QR codes ne mènent plus nulle part
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW}).status_code == 401
+    # l'autre restaurant n'a pas bougé
+    bp = login(app, "bobo", "patron")
+    assert bp.get("/api/dashboard").json()["orders"] == 1 and len(bp.get("/api/users").json()) == 4 and bp.get("/api/cards").json() == [7]
+    assert {r["slug"] for r in root.get("/api/admin/overview").json()["restaurants_list"]} == {"bobo"}
+    assert root.post(f"/api/admin/restaurants/{mama}/delete", json={"confirm": "mama"}).status_code == 404   # une seule fois

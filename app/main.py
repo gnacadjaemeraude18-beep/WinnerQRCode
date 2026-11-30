@@ -30,9 +30,9 @@ from .images import BadImage, clean_logo, clean_photo
 from .payments import CURRENCY, FedaPay, KeyRefused, PaymentError
 from .secrets_box import SecretsBox, generate_key
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
-from .auth import check_password, hash_password, new_token, token_hash, verify_password
+from .auth import check_password, hash_password, new_token, temp_password, token_hash, verify_password
 from . import __version__
-from .db import DEMO_MENU, connect, init_db, schema_version
+from .db import DEMO_MENU, connect, init_db, safety_copy, schema_version
 
 STATIC = Path(__file__).parent / "static"
 # Pas de 0/O, 1/I/L : le caissier recopie ce que le client lui montre.
@@ -84,14 +84,15 @@ class LoginIn(BaseModel):
     password: str
 
 
-class PasswordIn(BaseModel):
-    password: str = Field(min_length=8, max_length=100)
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(max_length=100)
+    new_password: str = Field(min_length=8, max_length=100)
 
 
 class UserIn(BaseModel):
+    """Création d'un compte : on ne choisit PAS son mot de passe, le système en génère un provisoire."""
     name: str = Field(min_length=2, max_length=40)
     role: str
-    password: str = Field(min_length=8, max_length=100)
 
 
 class ItemIn(BaseModel):
@@ -134,19 +135,16 @@ class SubscriptionIn(BaseModel):
 
 class AdminIn(BaseModel):
     name: str = Field(min_length=2, max_length=40)
-    password: str = Field(min_length=8, max_length=100)
 
 
-class OwnPasswordIn(BaseModel):
-    current_password: str
-    new_password: str = Field(min_length=8, max_length=100)
+class DeleteRestaurantIn(BaseModel):
+    confirm: str = Field(max_length=60)   # l'adresse exacte du restaurant, tapée à la main
 
 
 class RestaurantIn(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     slug: str = Field(pattern=SLUG_RE)
     patron_name: str = Field(min_length=2, max_length=40)
-    patron_password: str = Field(min_length=8, max_length=100)
     cards: int = Field(default=20, ge=0, le=200)
     demo_menu: bool = False
 
@@ -156,6 +154,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     pay_secret = os.getenv("PAYMENT_SECRET", "dev-payment-secret")
     dev_mode = os.getenv("ENV", "dev") == "dev"
     # « Le jour » se compte en heure locale (Bénin = UTC+1). Les dates sont stockées en UTC.
+    temp_days = int(os.getenv("TEMP_PASSWORD_DAYS", "7"))   # validité d'un mot de passe provisoire jamais utilisé
     trial_days = int(os.getenv("TRIAL_DAYS", "30"))   # essai offert à la création d'un restaurant
     stale_hours = int(os.getenv("STALE_HOURS", "6"))  # une commande jamais payée disparaît après ce délai
     # Mobile Money réel pas encore branché : proposé au client seulement en test, ou si on l'active explicitement.
@@ -309,18 +308,46 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(401, "Connexion requise")
         return row
 
+    PASSWORD_CHANGE_REQUIRED = "password_change_required"
+
+    def settled(user: sqlite3.Row) -> sqlite3.Row:
+        """Tant que le mot de passe provisoire n'a pas été remplacé, toutes les fonctions sont fermées."""
+        if user["must_change_password"]:
+            raise HTTPException(403, PASSWORD_CHANGE_REQUIRED)
+        return user
+
     def require(*roles: str):
         """Personnel d'un restaurant. Le patron a accès à tout dans SON restaurant."""
         def dep(user: sqlite3.Row = Depends(user_from_cookie)) -> sqlite3.Row:
+            settled(user)
             if user["role"] == "admin" or (user["role"] != "patron" and user["role"] not in roles):
                 raise HTTPException(403, "Accès refusé pour votre rôle")
             return user
         return dep
 
     def require_admin(user: sqlite3.Row = Depends(user_from_cookie)) -> sqlite3.Row:
+        settled(user)
         if user["role"] != "admin":
             raise HTTPException(403, "Réservé à la plateforme")
         return user
+
+    def issue_temp_password(user_id: int, name: str, role: str) -> str:
+        """Génère un mot de passe provisoire, ne le garde QUE haché, et oblige à le changer à la première connexion.
+        À appeler dans une transaction. Le texte en clair n'est renvoyé qu'une fois, à celui qui crée ou réinitialise."""
+        pw = temp_password(name, role)
+        salt, digest = hash_password(pw)
+        conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ?, must_change_password = 1, last_login_at = NULL, "
+                     "temp_expires_at = datetime('now', ?) WHERE id = ?", (salt, digest, f"+{temp_days} days", user_id))
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return pw
+
+    def account_state(u) -> dict:
+        """État d'un compte, montré à celui qui l'administre : actif, jamais connecté, provisoire à changer, expiré."""
+        if not u["must_change_password"]:
+            return {"state": "actif", "last_login_at": u["last_login_at"]}
+        expired = conn.execute("SELECT ? < datetime('now')", (u["temp_expires_at"] or "",)).fetchone()[0] == 1
+        state = "provisoire_expire" if expired else "jamais_connecte" if not u["last_login_at"] else "a_changer"
+        return {"state": state, "last_login_at": u["last_login_at"]}
 
     @app.post("/api/login")
     def login(body: LoginIn, request: Request, response: Response):
@@ -338,10 +365,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if body.restaurant:
             user = conn.execute(
                 "SELECT u.* FROM users u JOIN restaurants r ON r.id = u.restaurant_id "
-                "WHERE r.slug = ? AND u.name = ? AND u.active = 1", (body.restaurant, body.name)).fetchone()
+                "WHERE r.slug = ? AND u.name = ? AND u.active = 1 AND u.deleted_at IS NULL", (body.restaurant, body.name)).fetchone()
         else:
             user = conn.execute(
-                "SELECT * FROM users WHERE restaurant_id IS NULL AND name = ? AND active = 1",
+                "SELECT * FROM users WHERE restaurant_id IS NULL AND name = ? AND active = 1 AND deleted_at IS NULL",
                 (body.name,)).fetchone()
         if user:
             ok = verify_password(body.password, user["pw_salt"], user["pw_hash"])
@@ -355,6 +382,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
             security_log.warning("connexion échouée : restaurant=%r nom=%r adresse=%s", body.restaurant, body.name, ip)
             raise HTTPException(401, "Restaurant, nom ou mot de passe incorrect")
         failures.pop(key, None)
+        if user["must_change_password"] and user["temp_expires_at"] and conn.execute(
+                "SELECT ? < datetime('now')", (user["temp_expires_at"],)).fetchone()[0]:
+            raise HTTPException(401, "Ce mot de passe provisoire a expiré. Demandez-en un nouveau à la personne qui a créé votre compte.")
         if user["restaurant_id"] and not conn.execute(
                 "SELECT active FROM restaurants WHERE id = ?", (user["restaurant_id"],)).fetchone()[0]:
             raise HTTPException(403, "Ce restaurant est suspendu. Contactez le support.")
@@ -362,9 +392,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         with tx():
             conn.execute("DELETE FROM sessions WHERE created_at < datetime('now', ?)", (f"-{SESSION_HOURS + 1} hours",))  # ménage
             conn.execute("INSERT INTO sessions(token_hash, user_id) VALUES (?, ?)", (digest, user["id"]))
+            conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?", (user["id"],))
+            if user["must_change_password"]:   # le provisoire ne sert qu'à choisir son vrai mot de passe : une heure pour le faire
+                conn.execute("UPDATE users SET temp_expires_at = datetime('now', '+1 hours') WHERE id = ?", (user["id"],))
         response.set_cookie("staff_session", token, httponly=True, samesite="strict", secure=not dev_mode,
                             max_age=SESSION_HOURS * 3600)
-        return {"name": user["name"], "role": user["role"]}
+        return {"name": user["name"], "role": user["role"], "must_change_password": bool(user["must_change_password"])}
 
     @app.post("/api/logout")
     def logout(response: Response, staff_session: str | None = Cookie(default=None)):
@@ -376,18 +409,40 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/me")
     def me(user: sqlite3.Row = Depends(user_from_cookie)):
         ident = identity(user["restaurant_id"]) if user["restaurant_id"] else None
-        return {"name": user["name"], "role": user["role"],
+        return {"name": user["name"], "role": user["role"], "must_change_password": bool(user["must_change_password"]),
                 "restaurant": {"slug": ident["slug"], "name": ident["name"], "logo": ident["logo"],
                                "color": ident["theme"]["light"]["accent"]} if ident else None}
 
-    # --- Comptes du personnel (patron, dans son restaurant) ----------------
-    def weak(name: str, password: str) -> None:
-        reason = check_password(name, password)
+    @app.post("/api/me/password")
+    def change_own_password(body: ChangePasswordIn, request: Request, user: sqlite3.Row = Depends(user_from_cookie),
+                            staff_session: str | None = Cookie(default=None)):
+        """Chacun change SON mot de passe, quand il veut (patron, caissier, cuisine, administrateur). Obligatoire à la
+        première connexion. Il faut connaître l'actuel (ou le provisoire). Les autres appareils sont déconnectés."""
+        ip = request.client.host if request.client else "inconnue"
+        key = ("moi", str(user["id"]))
+        count, until = failures.get(key, (0, 0.0))
+        if until > time.time():
+            raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
+        if not verify_password(body.current_password, user["pw_salt"], user["pw_hash"]):
+            failures[key] = (count + 1, time.time() + 300 if count + 1 >= 5 else 0.0)
+            security_log.warning("changement de mot de passe refusé (mot de passe actuel faux) : compte %s depuis %s", user["id"], ip)
+            raise HTTPException(400, "Le mot de passe actuel est incorrect")
+        failures.pop(key, None)
+        if body.new_password == body.current_password:
+            raise HTTPException(400, "Choisissez un mot de passe différent de l'actuel")
+        reason = check_password(user["name"], body.new_password)
         if reason:
             raise HTTPException(400, reason)
+        salt, digest = hash_password(body.new_password)
+        with tx():
+            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ?, must_change_password = 0, temp_expires_at = NULL, "
+                         "password_changed_at = datetime('now') WHERE id = ?", (salt, digest, user["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (user["id"], token_hash(staff_session or "")))
+        return {"ok": True}
 
+    # --- Comptes du personnel (patron, dans son restaurant) ----------------
     def own_user(user_id: int, actor: sqlite3.Row) -> sqlite3.Row:
-        row = conn.execute("SELECT * FROM users WHERE id = ? AND restaurant_id = ?",
+        row = conn.execute("SELECT * FROM users WHERE id = ? AND restaurant_id = ? AND deleted_at IS NULL",
                            (user_id, actor["restaurant_id"])).fetchone()
         if not row:
             raise HTTPException(404, "Compte introuvable")
@@ -395,24 +450,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/users")
     def create_user(body: UserIn, actor: sqlite3.Row = Depends(require())):
+        """Crée un compte. Le mot de passe provisoire est GÉNÉRÉ par le système et renvoyé UNE SEULE FOIS :
+        le patron le transmet à la personne, qui devra le remplacer à sa première connexion."""
         if body.role not in STAFF_ROLES:
             raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(STAFF_ROLES)})")
-        weak(body.name, body.password)
-        salt, digest = hash_password(body.password)
         try:
             with tx():
-                cur = conn.execute(
-                    "INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,?,?,?)",
-                    (actor["restaurant_id"], body.name, body.role, salt, digest))
+                cur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,?,?,?)",
+                                   (actor["restaurant_id"], body.name, body.role, "", ""))
+                pw = issue_temp_password(cur.lastrowid, body.name, body.role)
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Ce nom existe déjà")
-        return {"id": cur.lastrowid, "name": body.name, "role": body.role}
+        return {"id": cur.lastrowid, "name": body.name, "role": body.role, "temporary_password": pw, "expires_in_days": temp_days}
 
     @app.get("/api/users")
     def list_users(actor: sqlite3.Row = Depends(require())):
-        rows = conn.execute("SELECT id, name, role, active FROM users WHERE restaurant_id = ? "
-                            "ORDER BY name", (actor["restaurant_id"],)).fetchall()
-        return [dict(r) for r in rows]
+        rows = conn.execute("SELECT id, name, role, active, must_change_password, temp_expires_at, last_login_at FROM users "
+                            "WHERE restaurant_id = ? AND deleted_at IS NULL ORDER BY name", (actor["restaurant_id"],)).fetchall()
+        return [{"id": r["id"], "name": r["name"], "role": r["role"], "active": r["active"], **account_state(r)} for r in rows]
 
     @app.post("/api/users/{user_id}/reactivate")
     def reactivate_user(user_id: int, actor: sqlite3.Row = Depends(require())):
@@ -421,17 +476,45 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.commit()
         return {"ok": True}
 
-    @app.post("/api/users/{user_id}/password")
-    def reset_password(user_id: int, body: PasswordIn, actor: sqlite3.Row = Depends(require())):
-        """Nouveau mot de passe (oubli). Les sessions ouvertes de ce compte sont coupées."""
+    @app.post("/api/users/{user_id}/reset-password")
+    def reset_password(user_id: int, actor: sqlite3.Row = Depends(require())):
+        """Mot de passe oublié : le système génère un NOUVEAU provisoire (renvoyé une seule fois), que la personne devra
+        remplacer. Personne, pas même le patron, ne connaît jamais le vrai mot de passe de quelqu'un d'autre."""
         target = own_user(user_id, actor)
-        weak(target["name"], body.password)
-        salt, digest = hash_password(body.password)
+        if user_id == actor["id"]:
+            raise HTTPException(400, "Pour votre propre mot de passe, utilisez « Changer mon mot de passe »")
         with tx():
-            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
-            if user_id != actor["id"]:  # le patron qui change son propre mot de passe reste connecté
-                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-        return {"ok": True}
+            pw = issue_temp_password(user_id, target["name"], target["role"])
+        return {"temporary_password": pw, "expires_in_days": temp_days}
+
+    def delete_account(user_id: int) -> bool:
+        """Supprime un compte pour de bon. À appeler dans une transaction. Renvoie True si l'historique a été conservé.
+        Sans historique d'encaissement, la ligne disparaît. Avec un historique, elle est GARDÉE (on doit toujours savoir
+        qui a pris quel argent) mais le compte devient inutilisable pour toujours, son nom est libéré, et l'historique
+        l'affiche sous la forme « awa (supprimé) »."""
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        used = conn.execute("SELECT 1 FROM orders WHERE cash_by = ? OR cash_received_by = ? LIMIT 1", (user_id, user_id)).fetchone()
+        if not used:
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            return False
+        u = conn.execute("SELECT name, restaurant_id FROM users WHERE id = ?", (user_id,)).fetchone()
+        label = f"{u['name']} (supprimé)"
+        if conn.execute("SELECT 1 FROM users WHERE COALESCE(restaurant_id, 0) = COALESCE(?, 0) AND name = ?", (u["restaurant_id"], label)).fetchone():
+            label = f"{u['name']} (supprimé {user_id})"
+        conn.execute("UPDATE users SET active = 0, deleted_at = datetime('now'), name = ?, pw_salt = '', pw_hash = '', "
+                     "must_change_password = 0, temp_expires_at = NULL WHERE id = ?", (label, user_id))
+        return True
+
+    @app.delete("/api/users/{user_id}")
+    def delete_user(user_id: int, actor: sqlite3.Row = Depends(require())):
+        """Le patron supprime un compte de son équipe. Définitif : pour une absence, préférez « Désactiver »."""
+        target = own_user(user_id, actor)
+        if user_id == actor["id"]:
+            raise HTTPException(400, "Vous ne pouvez pas supprimer votre propre compte")
+        with tx():
+            kept = delete_account(user_id)
+        security_log.info("compte supprimé : %s (%s) par %s", target["name"], target["role"], actor["name"])
+        return {"ok": True, "history_kept": kept}
 
     @app.post("/api/users/{user_id}/deactivate")
     def deactivate_user(user_id: int, actor: sqlite3.Row = Depends(require())):
@@ -1319,28 +1402,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Plateforme (administrateur : toi) ---------------------------------
     @app.post("/api/admin/restaurants")
     def create_restaurant(body: RestaurantIn, _: sqlite3.Row = Depends(require_admin)):
-        weak(body.patron_name, body.patron_password)
-        salt, digest = hash_password(body.patron_password)
         try:
             with tx():  # tout ou rien : restaurant, patron, cartes et menu d'exemple
                 cur = conn.execute("INSERT INTO restaurants(slug, name, paid_until) VALUES (?, ?, ?)",
                                    (body.slug, body.name, (today_local() + timedelta(days=trial_days)).isoformat()))
                 rid = cur.lastrowid
-                conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
-                             (rid, body.patron_name, salt, digest))
+                ucur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
+                                    (rid, body.patron_name, "", ""))
+                pw = issue_temp_password(ucur.lastrowid, body.patron_name, "patron")   # le propriétaire ne choisit PAS ce mot de passe
                 add_cards(rid, body.cards)
                 if body.demo_menu:
                     conn.executemany("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
                                      [(rid, n, p) for n, p in DEMO_MENU])
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Cette adresse (slug) est déjà prise")
-        return {"id": rid, "slug": body.slug, "url": f"/r/{body.slug}/patron"}
+        return {"id": rid, "slug": body.slug, "url": f"/r/{body.slug}/patron",
+                "patron": body.patron_name, "temporary_password": pw, "expires_in_days": temp_days}
 
     @app.get("/api/admin/restaurants")
     def list_restaurants(_: sqlite3.Row = Depends(require_admin)):
         rows = conn.execute(
             "SELECT r.id, r.slug, r.name, r.active, r.created_at, "
-            "(SELECT COUNT(*) FROM users u WHERE u.restaurant_id = r.id AND u.active = 1) AS users, "
+            "(SELECT COUNT(*) FROM users u WHERE u.restaurant_id = r.id AND u.active = 1 AND u.deleted_at IS NULL) AS users, "
             "(SELECT COUNT(*) FROM orders o WHERE o.restaurant_id = r.id AND o.status != 'en_attente_paiement') AS paid_orders "
             "FROM restaurants r ORDER BY r.created_at DESC").fetchall()
         return [dict(r) for r in rows]
@@ -1403,10 +1486,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not r:
             raise HTTPException(404, "Restaurant introuvable")
         out = restaurant_row(r)
-        out["patrons"] = [dict(x) for x in conn.execute(
-            "SELECT id, name, active FROM users WHERE restaurant_id = ? AND role = 'patron' ORDER BY name", (rid,))]
+        out["patrons"] = [{"id": x["id"], "name": x["name"], "active": x["active"], **account_state(x)} for x in conn.execute(
+            "SELECT id, name, active, must_change_password, temp_expires_at, last_login_at FROM users "
+            "WHERE restaurant_id = ? AND role = 'patron' AND deleted_at IS NULL ORDER BY name", (rid,))]
         out["team"] = {x["role"]: x["n"] for x in conn.execute(
-            "SELECT role, COUNT(*) AS n FROM users WHERE restaurant_id = ? AND active = 1 GROUP BY role", (rid,))}
+            "SELECT role, COUNT(*) AS n FROM users WHERE restaurant_id = ? AND active = 1 AND deleted_at IS NULL GROUP BY role", (rid,))}
         out["cards"] = conn.execute("SELECT COUNT(*) FROM cards WHERE restaurant_id = ?", (rid,)).fetchone()[0]
         out["menu_items"] = conn.execute("SELECT COUNT(*) FROM menu_items WHERE restaurant_id = ?", (rid,)).fetchone()[0]
         return out
@@ -1434,53 +1518,108 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.execute("UPDATE restaurants SET paid_until = ?, on_trial = 0 WHERE id = ?", (until.isoformat(), rid))
         return admin_restaurant(rid, _)
 
-    @app.post("/api/admin/users/{user_id}/password")
-    def admin_reset_patron_password(user_id: int, body: PasswordIn, _: sqlite3.Row = Depends(require_admin)):
-        """Un patron a oublié son mot de passe. L'administrateur ne peut changer que celui d'un PATRON
-        (pas d'un caissier ni de la cuisine : c'est au patron de s'en occuper)."""
+    @app.post("/api/admin/users/{user_id}/reset-password")
+    def admin_reset_patron_password(user_id: int, _: sqlite3.Row = Depends(require_admin)):
+        """Un patron a oublié son mot de passe : le système en génère un NOUVEAU provisoire (renvoyé une seule fois),
+        que le patron devra remplacer. Le propriétaire ne connaît donc jamais le vrai mot de passe d'un patron.
+        Seul celui d'un PATRON : un caissier ou la cuisine, c'est au patron de s'en occuper."""
         u = conn.execute("SELECT id, name FROM users WHERE id = ? AND role = 'patron' AND restaurant_id IS NOT NULL", (user_id,)).fetchone()
         if not u:
             raise HTTPException(404, "Patron introuvable")
-        weak(u["name"], body.password)
-        salt, digest = hash_password(body.password)
         with tx():
-            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
-            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-        return {"ok": True}
+            pw = issue_temp_password(user_id, u["name"], "patron")
+        return {"temporary_password": pw, "expires_in_days": temp_days}
+
+    @app.delete("/api/admin/users/{user_id}")
+    def admin_delete_patron(user_id: int, me_: sqlite3.Row = Depends(require_admin)):
+        """Supprime le compte d'un PATRON (définitif). Les comptes de son équipe sont l'affaire du patron."""
+        u = conn.execute("SELECT id, name FROM users WHERE id = ? AND role = 'patron' AND restaurant_id IS NOT NULL "
+                         "AND deleted_at IS NULL", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(404, "Patron introuvable")
+        with tx():
+            kept = delete_account(user_id)
+        security_log.info("patron supprimé : %s par %s", u["name"], me_["name"])
+        return {"ok": True, "history_kept": kept}
+
+    @app.delete("/api/admin/admins/{user_id}")
+    def admin_delete_admin(user_id: int, me_: sqlite3.Row = Depends(require_admin)):
+        if user_id == me_["id"]:
+            raise HTTPException(400, "Vous ne pouvez pas supprimer votre propre compte")
+        u = conn.execute("SELECT id, name FROM users WHERE id = ? AND restaurant_id IS NULL AND deleted_at IS NULL", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(404, "Administrateur introuvable")
+        with tx():
+            kept = delete_account(user_id)
+        security_log.info("administrateur supprimé : %s par %s", u["name"], me_["name"])
+        return {"ok": True, "history_kept": kept}
+
+    @app.post("/api/admin/restaurants/{rid}/delete")
+    def admin_delete_restaurant(rid: int, body: DeleteRestaurantIn, me_: sqlite3.Row = Depends(require_admin)):
+        """Supprime un restaurant et TOUTES ses données (commandes, équipe, menu, cartes, réglages). IRRÉVERSIBLE.
+        Garde-fous : le restaurant doit être suspendu, son adresse doit être retapée, aucun paiement en ligne ne doit
+        rester à régler, et une copie de sécurité de toute la base est faite juste avant."""
+        r = conn.execute("SELECT id, slug, active FROM restaurants WHERE id = ?", (rid,)).fetchone()
+        if not r:
+            raise HTTPException(404, "Restaurant introuvable")
+        if body.confirm != r["slug"]:
+            raise HTTPException(400, f"Pour confirmer, tapez exactement l'adresse du restaurant : {r['slug']}")
+        if r["active"]:
+            raise HTTPException(400, "Suspendez d'abord ce restaurant : sa suppression est définitive.")
+        if conn.execute("SELECT 1 FROM payments WHERE restaurant_id = ? AND (status = 'paid_orphan' OR (status = 'created' "
+                        "AND created_at > datetime('now', '-30 minutes'))) LIMIT 1", (rid,)).fetchone():
+            raise HTTPException(400, "Des paiements en ligne sont en cours ou à rembourser : réglez-les avant de supprimer ce restaurant.")
+        backup = safety_copy(conn, f"suppression-{r['slug']}")   # de quoi revenir en arrière en cas d'erreur
+        with tx():
+            for sql in (
+                "DELETE FROM payments WHERE restaurant_id = ?",
+                "DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE restaurant_id = ?)",
+                "DELETE FROM orders WHERE restaurant_id = ?",
+                "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE restaurant_id = ?)",
+                "DELETE FROM users WHERE restaurant_id = ?",
+                "DELETE FROM cards WHERE restaurant_id = ?",
+                "DELETE FROM menu_items WHERE restaurant_id = ?",
+                "DELETE FROM categories WHERE restaurant_id = ?",
+                "DELETE FROM payment_settings WHERE restaurant_id = ?",
+                "DELETE FROM restaurants WHERE id = ?",
+            ):
+                conn.execute(sql, (rid,))
+        security_log.warning("RESTAURANT SUPPRIMÉ : %s par %s (copie de sécurité : %s)", r["slug"], me_["name"], backup)
+        return {"ok": True, "backup": backup.rsplit("/", 1)[-1] if backup else None}
 
     @app.post("/api/admin/restaurants/{rid}/patrons")
-    def admin_add_patron(rid: int, body: UserIn, _: sqlite3.Row = Depends(require_admin)):
-        """Ajoute un patron (par exemple quand il n'en reste aucun d'actif)."""
+    def admin_add_patron(rid: int, body: AdminIn, _: sqlite3.Row = Depends(require_admin)):   # AdminIn : le nom seulement, le rôle est toujours « patron »
+        """Ajoute un patron (par exemple quand il n'en reste aucun d'actif). Mot de passe provisoire généré."""
         if not conn.execute("SELECT 1 FROM restaurants WHERE id = ?", (rid,)).fetchone():
             raise HTTPException(404, "Restaurant introuvable")
-        weak(body.name, body.password)
-        salt, digest = hash_password(body.password)
         try:
             with tx():
                 cur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
-                                   (rid, body.name, salt, digest))
+                                   (rid, body.name, "", ""))
+                pw = issue_temp_password(cur.lastrowid, body.name, "patron")
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Ce nom existe déjà dans ce restaurant")
-        return {"id": cur.lastrowid, "name": body.name, "role": "patron"}
+        return {"id": cur.lastrowid, "name": body.name, "role": "patron", "temporary_password": pw, "expires_in_days": temp_days}
 
     @app.get("/api/admin/admins")
     def admin_list_admins(_: sqlite3.Row = Depends(require_admin)):
-        return [dict(r) for r in conn.execute("SELECT id, name, active FROM users WHERE restaurant_id IS NULL ORDER BY name")]
+        return [{"id": r["id"], "name": r["name"], "active": r["active"], **account_state(r)} for r in conn.execute(
+            "SELECT id, name, active, must_change_password, temp_expires_at, last_login_at FROM users WHERE restaurant_id IS NULL AND deleted_at IS NULL ORDER BY name")]
 
     @app.post("/api/admin/admins")
     def admin_add_admin(body: AdminIn, _: sqlite3.Row = Depends(require_admin)):
-        weak(body.name, body.password)
-        salt, digest = hash_password(body.password)
+        """Ajoute un administrateur de la plateforme. Mot de passe provisoire généré, à changer à la première connexion."""
         try:
             with tx():
                 cur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (NULL,?,'admin',?,?)",
-                                   (body.name, salt, digest))
+                                   (body.name, "", ""))
+                pw = issue_temp_password(cur.lastrowid, body.name, "admin")
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Ce nom existe déjà")
-        return {"id": cur.lastrowid, "name": body.name}
+        return {"id": cur.lastrowid, "name": body.name, "temporary_password": pw, "expires_in_days": temp_days}
 
     def set_admin_active(user_id: int, active: int, me_: sqlite3.Row):
-        if not conn.execute("SELECT 1 FROM users WHERE id = ? AND restaurant_id IS NULL", (user_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM users WHERE id = ? AND restaurant_id IS NULL AND deleted_at IS NULL", (user_id,)).fetchone():
             raise HTTPException(404, "Administrateur introuvable")
         if user_id == me_["id"] and not active:
             raise HTTPException(400, "Vous ne pouvez pas désactiver votre propre compte")
@@ -1497,20 +1636,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/admin/admins/{user_id}/reactivate")
     def admin_reactivate(user_id: int, me_: sqlite3.Row = Depends(require_admin)):
         return set_admin_active(user_id, 1, me_)
-
-    @app.post("/api/admin/me/password")
-    def admin_change_own_password(body: OwnPasswordIn, me_: sqlite3.Row = Depends(require_admin),
-                                  staff_session: str | None = Cookie(default=None)):
-        """Change son propre mot de passe (il faut connaître l'actuel). Les autres sessions de ce compte sont coupées."""
-        if not verify_password(body.current_password, me_["pw_salt"], me_["pw_hash"]):
-            raise HTTPException(400, "Le mot de passe actuel est incorrect")
-        weak(me_["name"], body.new_password)
-        salt, digest = hash_password(body.new_password)
-        with tx():
-            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, me_["id"]))
-            conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
-                         (me_["id"], token_hash(staff_session or "")))
-        return {"ok": True}
 
     @app.get("/healthz")
     def healthz():
