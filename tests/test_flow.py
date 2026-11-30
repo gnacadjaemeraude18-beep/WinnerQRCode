@@ -392,3 +392,15 @@ def test_two_cashiers_cannot_both_cash_the_same_order(app):
     assert awa.get("/api/cashier/pending").json() == []                 # disparue des deux listes
     d = patron.get("/api/dashboard").json()
     assert d["by_method"]["cash"] == 3500 and d["cash_by_cashier"] == [{"name": "koffi", "orders": 1, "total": 3500}]  # encaissée une seule fois
+
+
+def test_patron_cashing_in_is_recorded_under_his_own_name(app):
+    """Quand le patron encaisse à la place d'un caissier, c'est lui qui apparaît."""
+    patron, c = login(app, "mama", "patron"), web(app)
+    oid = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})
+    assert patron.post(f"/api/cashier/{oid}/cash").json()["status"] == "payee"
+    d = patron.get("/api/dashboard").json()
+    assert d["cash_by_cashier"] == [{"name": "patron", "orders": 1, "total": 7000}]
+    from datetime import date
+    h = patron.get("/api/history/orders", params={"day": date.today().isoformat()}).json()
+    assert [(o["cashier"], o["total"]) for o in h] == [("patron", 7000)]
