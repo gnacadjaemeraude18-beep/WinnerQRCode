@@ -1,16 +1,20 @@
 // Utilitaires communs aux pages du personnel : connexion par compte, appels API.
+// L'adresse du restaurant vient de l'URL (/r/<slug>/...). Sur /admin, pas de restaurant.
+const SLUG = (location.pathname.match(/^\/r\/([^/]+)/) || [])[1] || "";
+const BASE = SLUG ? `/r/${SLUG}/` : "/";
 function showLogin(message) {
   if (document.querySelector(".overlay")) return;
   const o = document.createElement("div");
   o.className = "overlay";
-  o.innerHTML = '<form><h1>Connexion</h1><input id="n" placeholder="Nom" autocomplete="username" autofocus>' +
+  o.innerHTML = '<form><h1>Connexion</h1><div class="muted" id="rest"></div><input id="n" placeholder="Nom" autocomplete="username" autofocus>' +
     '<input id="p" type="password" placeholder="Mot de passe" autocomplete="current-password">' +
     '<div class="muted" id="err"></div><button>Entrer</button></form>';
   o.querySelector("#err").textContent = message || "";
+  o.querySelector("#rest").textContent = SLUG ? `Restaurant : ${SLUG}` : "Administration de la plateforme";
   o.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
     const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: o.querySelector("#n").value.trim(), password: o.querySelector("#p").value }) });
+      body: JSON.stringify({ restaurant: SLUG || null, name: o.querySelector("#n").value.trim(), password: o.querySelector("#p").value }) });
     if (r.ok) location.reload();
     else o.querySelector("#err").textContent = (await r.json().catch(() => ({}))).detail || "Erreur";
   };
@@ -39,8 +43,9 @@ function minutesSince(sqlUtc) {  // SQLite stocke en UTC : "AAAA-MM-JJ HH:MM:SS"
 async function init() {  // vérifie la connexion, affiche le nom et le bouton de déconnexion
   let me;
   try { me = await api("/api/me"); } catch (e) { return null; }
+  document.querySelectorAll("a[data-page]").forEach((a) => { a.href = BASE + a.dataset.page; });
   const who = document.getElementById("who");
-  who.textContent = `${me.name} (${me.role}) `;
+  who.textContent = `${me.name} (${me.role}${me.restaurant ? ", " + me.restaurant.name : ""}) `;
   const out = el("button", "link", "Déconnexion");
   out.onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); };
   who.append(out);

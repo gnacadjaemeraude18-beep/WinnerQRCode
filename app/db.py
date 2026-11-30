@@ -1,44 +1,59 @@
-"""Accès SQLite et schéma."""
+"""Accès SQLite et schéma (une base partagée, chaque donnée porte son restaurant_id)."""
 import sqlite3
+import threading
 
 SCHEMA = """
--- Une carte = un numéro + un jeton secret. Pas d'état : la boîte à l'entrée fait foi
--- (carte dans la boîte = libre, carte sur une table = occupée).
-CREATE TABLE IF NOT EXISTS cards (
-    number INTEGER PRIMARY KEY,
-    token  TEXT NOT NULL UNIQUE
+CREATE TABLE IF NOT EXISTS restaurants (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug       TEXT NOT NULL UNIQUE,            -- adresse : /r/<slug>/...
+    name       TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,      -- 0 = suspendu par la plateforme
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
--- Comptes du personnel : un compte par personne, avec un rôle.
+-- Comptes : admin (plateforme, sans restaurant) ou personnel d'un restaurant.
 CREATE TABLE IF NOT EXISTS users (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    name    TEXT NOT NULL UNIQUE,
-    role    TEXT NOT NULL CHECK (role IN ('caissier','cuisine','patron')),
-    pw_salt TEXT NOT NULL,
-    pw_hash TEXT NOT NULL,
-    active  INTEGER NOT NULL DEFAULT 1
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id INTEGER REFERENCES restaurants(id),
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('admin','caissier','cuisine','patron')),
+    pw_salt       TEXT NOT NULL,
+    pw_hash       TEXT NOT NULL,
+    active        INTEGER NOT NULL DEFAULT 1,
+    CHECK ((role = 'admin') = (restaurant_id IS NULL))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS users_unique_name ON users(COALESCE(restaurant_id, 0), name);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- Une carte = un numéro + un jeton secret. Pas d'état : la boîte à l'entrée fait foi.
+CREATE TABLE IF NOT EXISTS cards (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+    number        INTEGER NOT NULL,
+    token         TEXT NOT NULL UNIQUE,
+    UNIQUE (restaurant_id, number)
+);
 CREATE TABLE IF NOT EXISTS menu_items (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    name      TEXT NOT NULL,
-    price     INTEGER NOT NULL,                -- en FCFA, entier
-    available INTEGER NOT NULL DEFAULT 1
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+    name          TEXT NOT NULL,
+    price         INTEGER NOT NULL,             -- en FCFA, entier
+    available     INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS orders (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    card_number INTEGER NOT NULL REFERENCES cards(number),
-    device_id   TEXT NOT NULL,        -- téléphone qui a commandé
-    total       INTEGER NOT NULL,
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    card_number    INTEGER NOT NULL,
+    device_id      TEXT NOT NULL,               -- téléphone qui a commandé
+    total          INTEGER NOT NULL,
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
-    status      TEXT NOT NULL DEFAULT 'en_attente_paiement',
-    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    paid_at     TEXT,
-    payment_method TEXT,              -- mobile_money | cash | dev
-    cash_by     INTEGER REFERENCES users(id)  -- caissier qui a encaissé les espèces
+    status         TEXT NOT NULL DEFAULT 'en_attente_paiement',
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    paid_at        TEXT,
+    payment_method TEXT,                        -- mobile_money | cash | dev
+    cash_by        INTEGER REFERENCES users(id) -- caissier qui a encaissé les espèces
 );
 CREATE TABLE IF NOT EXISTS order_items (
     order_id INTEGER NOT NULL REFERENCES orders(id),
@@ -53,15 +68,33 @@ DEMO_MENU = [("Poulet braisé", 3500), ("Poisson braisé", 4000),
              ("Alloco", 1500), ("Jus de bissap", 500)]
 
 
-def connect(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+class Db:
+    """Une connexion SQLite par thread : FastAPI exécute les routes dans un pool de threads,
+    et partager une seule connexion entre eux plante dès que deux requêtes se croisent."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._local = threading.local()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=10)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 10000")  # attend au lieu d'échouer si la base est occupée
+            conn.execute("PRAGMA foreign_keys = ON")
+            self._local.conn = conn
+        return conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn(), name)
 
 
-def init_db(conn: sqlite3.Connection, seed_menu: bool = True) -> None:
+def connect(path: str) -> Db:
+    return Db(path)
+
+
+def init_db(conn) -> None:
+    conn.execute("PRAGMA journal_mode = WAL")  # lectures et écriture en parallèle (réglage durable de la base)
     conn.executescript(SCHEMA)
-    if seed_menu and conn.execute("SELECT COUNT(*) FROM menu_items").fetchone()[0] == 0:
-        conn.executemany("INSERT INTO menu_items(name, price) VALUES (?, ?)", DEMO_MENU)
     conn.commit()

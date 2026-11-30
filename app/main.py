@@ -1,24 +1,34 @@
-"""WinnerQRCode : commande par QR code, paiement obligatoire avant cuisine."""
+"""WinnerQRCode (SaaS multi-restaurants) : commande par QR code, paiement avant cuisine.
+
+Isolation : chaque requête du personnel est filtrée par le restaurant de la session ;
+chaque requête client par le restaurant de la carte scannée. Jamais par un identifiant
+envoyé par le navigateur.
+"""
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
-
 from pathlib import Path
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
+import qrcode
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Header, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .auth import ROLES, hash_password, new_token, token_hash, verify_password
-from .db import connect, init_db
+from .auth import hash_password, new_token, token_hash, verify_password
+from .db import DEMO_MENU, connect, init_db
 
 STATIC = Path(__file__).parent / "static"
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
+STAFF_ROLES = ("caissier", "cuisine", "patron")
+PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes")
+SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
 
 class OrderLine(BaseModel):
@@ -26,7 +36,12 @@ class OrderLine(BaseModel):
     qty: int = Field(ge=1, le=20)
 
 
+class OrderIn(BaseModel):
+    lines: list[OrderLine] = Field(min_length=1, max_length=30)
+
+
 class LoginIn(BaseModel):
+    restaurant: str | None = None  # absent = compte de la plateforme
     name: str
     password: str
 
@@ -41,8 +56,28 @@ class UserIn(BaseModel):
     password: str = Field(min_length=6, max_length=100)
 
 
-class OrderIn(BaseModel):
-    lines: list[OrderLine] = Field(min_length=1, max_length=30)
+class ItemIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    price: int = Field(ge=0, le=1_000_000)
+
+
+class ItemPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    price: int | None = Field(default=None, ge=0, le=1_000_000)
+    available: bool | None = None
+
+
+class CardsIn(BaseModel):
+    count: int = Field(ge=1, le=200)
+
+
+class RestaurantIn(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    slug: str = Field(pattern=SLUG_RE)
+    patron_name: str = Field(min_length=2, max_length=40)
+    patron_password: str = Field(min_length=6, max_length=100)
+    cards: int = Field(default=20, ge=0, le=200)
+    demo_menu: bool = False
 
 
 def create_app(db_path: str | None = None) -> FastAPI:
@@ -54,14 +89,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
     init_db(conn)
     app = FastAPI(title="WinnerQRCode")
 
-    # --- Comptes du personnel ----------------------------------------------
-    failures: dict[str, tuple[int, float]] = {}  # nom -> (échecs, bloqué jusqu'à)
+    # --- Authentification du personnel -------------------------------------
+    failures: dict[tuple, tuple[int, float]] = {}  # (restaurant, nom) -> (échecs, bloqué jusqu'à)
     SESSION_HOURS = 12
 
     def user_from_cookie(staff_session: str | None = Cookie(default=None)) -> sqlite3.Row:
         row = conn.execute(
             "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = ? AND u.active = 1 "
+            "LEFT JOIN restaurants r ON r.id = u.restaurant_id "
+            "WHERE s.token_hash = ? AND u.active = 1 AND (u.restaurant_id IS NULL OR r.active = 1) "
             f"AND s.created_at > datetime('now', '-{SESSION_HOURS} hours')",
             (token_hash(staff_session or ""),)).fetchone()
         if not row:
@@ -69,30 +105,46 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return row
 
     def require(*roles: str):
-        """Le patron a accès à tout ; les autres seulement à leur rôle."""
+        """Personnel d'un restaurant. Le patron a accès à tout dans SON restaurant."""
         def dep(user: sqlite3.Row = Depends(user_from_cookie)) -> sqlite3.Row:
-            if user["role"] != "patron" and user["role"] not in roles:
+            if user["role"] == "admin" or (user["role"] != "patron" and user["role"] not in roles):
                 raise HTTPException(403, "Accès refusé pour votre rôle")
             return user
         return dep
 
+    def require_admin(user: sqlite3.Row = Depends(user_from_cookie)) -> sqlite3.Row:
+        if user["role"] != "admin":
+            raise HTTPException(403, "Réservé à la plateforme")
+        return user
+
     @app.post("/api/login")
     def login(body: LoginIn, response: Response):
-        count, until = failures.get(body.name, (0, 0.0))
+        key = (body.restaurant or "", body.name)
+        count, until = failures.get(key, (0, 0.0))
         if until > time.time():
             raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
-        user = conn.execute(
-            "SELECT * FROM users WHERE name = ? AND active = 1", (body.name,)).fetchone()
+        user = None
+        if body.restaurant:
+            user = conn.execute(
+                "SELECT u.* FROM users u JOIN restaurants r ON r.id = u.restaurant_id "
+                "WHERE r.slug = ? AND u.name = ? AND u.active = 1", (body.restaurant, body.name)).fetchone()
+        else:
+            user = conn.execute(
+                "SELECT * FROM users WHERE restaurant_id IS NULL AND name = ? AND active = 1",
+                (body.name,)).fetchone()
         if user:
             ok = verify_password(body.password, user["pw_salt"], user["pw_hash"])
-        else:  # nom inconnu : même temps de calcul, pour ne pas révéler quels noms existent
+        else:  # inconnu : même temps de calcul, pour ne pas révéler quels comptes existent
             verify_password(body.password, "00" * 16, "00" * 32)
             ok = False
         if not ok:
             count += 1
-            failures[body.name] = (count, time.time() + 300 if count >= 5 else 0.0)
-            raise HTTPException(401, "Nom ou mot de passe incorrect")
-        failures.pop(body.name, None)
+            failures[key] = (count, time.time() + 300 if count >= 5 else 0.0)
+            raise HTTPException(401, "Restaurant, nom ou mot de passe incorrect")
+        failures.pop(key, None)
+        if user["restaurant_id"] and not conn.execute(
+                "SELECT active FROM restaurants WHERE id = ?", (user["restaurant_id"],)).fetchone()[0]:
+            raise HTTPException(403, "Ce restaurant est suspendu. Contactez le support.")
         token, digest = new_token()
         conn.execute("INSERT INTO sessions(token_hash, user_id) VALUES (?, ?)", (digest, user["id"]))
         conn.commit()
@@ -109,76 +161,154 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/me")
     def me(user: sqlite3.Row = Depends(user_from_cookie)):
-        return {"name": user["name"], "role": user["role"]}
+        r = conn.execute("SELECT slug, name FROM restaurants WHERE id = ?", (user["restaurant_id"],)).fetchone()
+        return {"name": user["name"], "role": user["role"],
+                "restaurant": dict(r) if r else None}
+
+    # --- Comptes du personnel (patron, dans son restaurant) ----------------
+    def own_user(user_id: int, actor: sqlite3.Row) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM users WHERE id = ? AND restaurant_id = ?",
+                           (user_id, actor["restaurant_id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Compte introuvable")
+        return row
 
     @app.post("/api/users")
-    def create_user(body: UserIn, _: sqlite3.Row = Depends(require())):
-        if body.role not in ROLES:
-            raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(ROLES)})")
+    def create_user(body: UserIn, actor: sqlite3.Row = Depends(require())):
+        if body.role not in STAFF_ROLES:
+            raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(STAFF_ROLES)})")
         salt, digest = hash_password(body.password)
         try:
-            cur = conn.execute("INSERT INTO users(name, role, pw_salt, pw_hash) VALUES (?,?,?,?)",
-                               (body.name, body.role, salt, digest))
+            cur = conn.execute(
+                "INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,?,?,?)",
+                (actor["restaurant_id"], body.name, body.role, salt, digest))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Ce nom existe déjà")
         conn.commit()
         return {"id": cur.lastrowid, "name": body.name, "role": body.role}
 
     @app.get("/api/users")
-    def list_users(_: sqlite3.Row = Depends(require())):
-        rows = conn.execute("SELECT id, name, role, active FROM users ORDER BY name").fetchall()
+    def list_users(actor: sqlite3.Row = Depends(require())):
+        rows = conn.execute("SELECT id, name, role, active FROM users WHERE restaurant_id = ? "
+                            "ORDER BY name", (actor["restaurant_id"],)).fetchall()
         return [dict(r) for r in rows]
 
     @app.post("/api/users/{user_id}/reactivate")
-    def reactivate_user(user_id: int, _: sqlite3.Row = Depends(require())):
-        cur = conn.execute("UPDATE users SET active = 1 WHERE id = ?", (user_id,))
+    def reactivate_user(user_id: int, actor: sqlite3.Row = Depends(require())):
+        own_user(user_id, actor)
+        conn.execute("UPDATE users SET active = 1 WHERE id = ?", (user_id,))
         conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(404, "Compte introuvable")
         return {"ok": True}
 
     @app.post("/api/users/{user_id}/password")
     def reset_password(user_id: int, body: PasswordIn, actor: sqlite3.Row = Depends(require())):
         """Nouveau mot de passe (oubli). Les sessions ouvertes de ce compte sont coupées."""
+        own_user(user_id, actor)
         salt, digest = hash_password(body.password)
-        cur = conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?",
-                           (salt, digest, user_id))
-        if cur.rowcount == 0:
-            raise HTTPException(404, "Compte introuvable")
+        conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
         if user_id != actor["id"]:  # le patron qui change son propre mot de passe reste connecté
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         conn.commit()
         return {"ok": True}
 
     @app.post("/api/users/{user_id}/deactivate")
-    def deactivate_user(user_id: int, me_: sqlite3.Row = Depends(require())):
-        if user_id == me_["id"]:
+    def deactivate_user(user_id: int, actor: sqlite3.Row = Depends(require())):
+        own_user(user_id, actor)
+        if user_id == actor["id"]:
             raise HTTPException(400, "Vous ne pouvez pas désactiver votre propre compte")
         conn.execute("UPDATE users SET active = 0 WHERE id = ?", (user_id,))
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         conn.commit()
         return {"ok": True}
 
+    # --- Menu du restaurant (patron) ---------------------------------------
+    @app.get("/api/menu/items")
+    def menu_items(actor: sqlite3.Row = Depends(require())):
+        rows = conn.execute("SELECT id, name, price, available FROM menu_items "
+                            "WHERE restaurant_id = ? ORDER BY id", (actor["restaurant_id"],)).fetchall()
+        return [dict(r) for r in rows]
+
+    @app.post("/api/menu/items")
+    def add_menu_item(body: ItemIn, actor: sqlite3.Row = Depends(require())):
+        cur = conn.execute("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
+                           (actor["restaurant_id"], body.name.strip(), body.price))
+        conn.commit()
+        return {"id": cur.lastrowid, **body.model_dump()}
+
+    @app.patch("/api/menu/items/{item_id}")
+    def edit_menu_item(item_id: int, body: ItemPatch, actor: sqlite3.Row = Depends(require())):
+        row = conn.execute("SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ?",
+                           (item_id, actor["restaurant_id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Plat introuvable")
+        name = body.name.strip() if body.name is not None else row["name"]
+        price = body.price if body.price is not None else row["price"]
+        avail = int(body.available) if body.available is not None else row["available"]
+        conn.execute("UPDATE menu_items SET name=?, price=?, available=? WHERE id=?",
+                     (name, price, avail, item_id))
+        conn.commit()
+        return {"id": item_id, "name": name, "price": price, "available": bool(avail)}
+
+    # --- Cartes QR du restaurant (patron) ----------------------------------
+    @app.get("/api/cards")
+    def list_cards(actor: sqlite3.Row = Depends(require())):
+        rows = conn.execute("SELECT number FROM cards WHERE restaurant_id = ? ORDER BY number",
+                            (actor["restaurant_id"],)).fetchall()
+        return [r["number"] for r in rows]
+
+    def add_cards(restaurant_id: int, count: int) -> list[int]:
+        start = conn.execute("SELECT COALESCE(MAX(number), 0) FROM cards WHERE restaurant_id = ?",
+                             (restaurant_id,)).fetchone()[0]
+        nums = list(range(start + 1, start + count + 1))
+        conn.executemany("INSERT INTO cards(restaurant_id, number, token) VALUES (?,?,?)",
+                         [(restaurant_id, n, secrets.token_urlsafe(24)) for n in nums])
+        return nums
+
+    @app.post("/api/cards")
+    def new_cards(body: CardsIn, actor: sqlite3.Row = Depends(require())):
+        nums = add_cards(actor["restaurant_id"], body.count)
+        conn.commit()
+        return nums
+
+    @app.get("/api/cards/{number}/qr.png")
+    def card_qr(number: int, request: Request, actor: sqlite3.Row = Depends(require())):
+        card = conn.execute("SELECT token FROM cards WHERE restaurant_id = ? AND number = ?",
+                            (actor["restaurant_id"], number)).fetchone()
+        if not card:
+            raise HTTPException(404, "Carte inconnue")
+        base = os.getenv("BASE_URL") or str(request.base_url)
+        buf = io.BytesIO()
+        qrcode.make(f"{base.rstrip('/')}/c/{card['token']}").save(buf, format="PNG")
+        return Response(buf.getvalue(), media_type="image/png")
+
+    # --- Client (sans compte) ----------------------------------------------
     def current_card(token: str | None) -> sqlite3.Row:
-        row = conn.execute("SELECT * FROM cards WHERE token = ?", (token or "",)).fetchone()
+        row = conn.execute(
+            "SELECT c.*, r.active FROM cards c JOIN restaurants r ON r.id = c.restaurant_id "
+            "WHERE c.token = ?", (token or "",)).fetchone()
         if not row:
             raise HTTPException(401, "Scannez le QR code de votre carte")
+        if not row["active"]:
+            raise HTTPException(403, "Ce restaurant n'est pas disponible")
         return row
 
-    # --- Client -------------------------------------------------------------
     @app.get("/c/{token}")
     def scan(token: str, response: Response, sid: str | None = Cookie(default=None)):
         """Scan du QR : retient la carte et identifie ce téléphone. Aucun verrou."""
-        card = conn.execute("SELECT * FROM cards WHERE token = ?", (token,)).fetchone()
+        card = current_card(token) if conn.execute(
+            "SELECT 1 FROM cards WHERE token = ?", (token,)).fetchone() else None
         if not card:
             raise HTTPException(404, "QR code inconnu")
         response.set_cookie("sid", sid or secrets.token_urlsafe(24), httponly=True, samesite="lax")
         response.set_cookie("card", token, httponly=True, samesite="lax")
-        return {"card": card["number"]}
+        name = conn.execute("SELECT name FROM restaurants WHERE id = ?", (card["restaurant_id"],)).fetchone()[0]
+        return {"restaurant": name, "card": card["number"]}
 
     @app.get("/api/menu")
-    def menu():
-        rows = conn.execute("SELECT id, name, price FROM menu_items WHERE available=1").fetchall()
+    def menu(card: str | None = Cookie(default=None)):
+        c = current_card(card)
+        rows = conn.execute("SELECT id, name, price FROM menu_items "
+                            "WHERE restaurant_id = ? AND available = 1", (c["restaurant_id"],)).fetchall()
         return [dict(r) for r in rows]
 
     @app.post("/api/orders")
@@ -187,18 +317,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Crée la commande en attente de paiement. La cuisine ne la voit PAS."""
         if not sid:
             raise HTTPException(401, "Scannez le QR code de votre carte")
-        row = current_card(card)
+        c = current_card(card)
         items, total = [], 0
         for line in body.lines:
             it = conn.execute(
-                "SELECT * FROM menu_items WHERE id=? AND available=1", (line.item_id,)).fetchone()
+                "SELECT * FROM menu_items WHERE id = ? AND restaurant_id = ? AND available = 1",
+                (line.item_id, c["restaurant_id"])).fetchone()
             if not it:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
         cur = conn.execute(
-            "INSERT INTO orders(card_number, device_id, total) VALUES (?, ?, ?)",
-            (row["number"], sid, total))
+            "INSERT INTO orders(restaurant_id, card_number, device_id, total) VALUES (?,?,?,?)",
+            (c["restaurant_id"], c["number"], sid, total))
         oid = cur.lastrowid
         conn.executemany(
             "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
@@ -208,24 +339,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
-        row = conn.execute(
-            "SELECT id, total, status FROM orders WHERE id=? AND device_id=?",
-            (order_id, sid or "")).fetchone()
+        row = conn.execute("SELECT id, total, status FROM orders WHERE id = ? AND device_id = ?",
+                           (order_id, sid or "")).fetchone()
         if not row:
             raise HTTPException(404, "Commande introuvable")
         return dict(row)
 
-    # --- Paiement -----------------------------------------------------------
-    def mark_paid(order_id: int, method: str, cash_by: int | None = None) -> bool:
+    # --- Paiement ------------------------------------------------------------
+    def mark_paid(order_id: int, method: str, cash_by: int | None = None,
+                  restaurant_id: int | None = None) -> bool:
         cur = conn.execute(
-            "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=?, "
-            "cash_by=? WHERE id=? AND status='en_attente_paiement'", (method, cash_by, order_id))
+            "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=?, cash_by=? "
+            "WHERE id=? AND status='en_attente_paiement' AND (? IS NULL OR restaurant_id = ?)",
+            (method, cash_by, order_id, restaurant_id, restaurant_id))
         conn.commit()
         return cur.rowcount == 1
 
     @app.post("/api/payments/webhook")
     async def payment_webhook(request: Request, x_signature: str = Header(default="")):
-        """Appelé par l'opérateur de paiement. Signature HMAC obligatoire."""
+        """Appelé par l'opérateur de paiement. Signature HMAC obligatoire.
+        (À terme : un secret par restaurant, lié à son compte marchand.)"""
         raw = await request.body()
         expected = hmac.new(pay_secret.encode(), raw, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(x_signature, expected):
@@ -241,39 +374,40 @@ def create_app(db_path: str | None = None) -> FastAPI:
             """Simule un paiement réussi (désactivé hors ENV=dev)."""
             return {"ok": mark_paid(order_id, "dev")}
 
-    # --- Caisse (paiement en espèces) ---------------------------------------
-    @app.get("/api/cashier/pending", dependencies=[Depends(require("caissier"))])
-    def pending_orders():
-        """Commandes pas encore payées : le caissier retrouve celle du client."""
+    # --- Caisse (espèces) -----------------------------------------------------
+    @app.get("/api/cashier/pending")
+    def pending_orders(user: sqlite3.Row = Depends(require("caissier"))):
         rows = conn.execute(
             "SELECT id, card_number, total, created_at FROM orders "
-            "WHERE status='en_attente_paiement' ORDER BY created_at").fetchall()
+            "WHERE restaurant_id = ? AND status='en_attente_paiement' ORDER BY created_at",
+            (user["restaurant_id"],)).fetchall()
         return [dict(r) for r in rows]
 
     @app.post("/api/cashier/{order_id}/cash")
     def pay_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
         """Le caissier a encaissé les espèces : la commande part en cuisine. On garde son nom."""
-        if not mark_paid(order_id, "cash", user["id"]):
+        if not mark_paid(order_id, "cash", user["id"], user["restaurant_id"]):
             raise HTTPException(400, "Commande introuvable ou déjà payée")
         return {"order_id": order_id, "status": "payee"}
 
-    # --- Cuisine / personnel -----------------------------------------------
-    @app.get("/api/kitchen", dependencies=[Depends(require("cuisine"))])
-    def kitchen():
+    # --- Cuisine ----------------------------------------------------------------
+    @app.get("/api/kitchen")
+    def kitchen(user: sqlite3.Row = Depends(require("cuisine"))):
         """Uniquement les commandes PAYÉES et pas encore servies."""
         orders = conn.execute(
-            "SELECT id, card_number, status, paid_at FROM orders "
-            "WHERE status IN ('payee','en_preparation','prete') ORDER BY paid_at").fetchall()
+            "SELECT id, card_number, status, paid_at FROM orders WHERE restaurant_id = ? "
+            "AND status IN ('payee','en_preparation','prete') ORDER BY paid_at",
+            (user["restaurant_id"],)).fetchall()
         out = []
         for o in orders:
-            lines = conn.execute(
-                "SELECT name, qty FROM order_items WHERE order_id=?", (o["id"],)).fetchall()
+            lines = conn.execute("SELECT name, qty FROM order_items WHERE order_id=?", (o["id"],)).fetchall()
             out.append({**dict(o), "lines": [dict(line) for line in lines]})
         return out
 
-    @app.post("/api/kitchen/{order_id}/next", dependencies=[Depends(require("cuisine"))])
-    def advance(order_id: int):
-        o = conn.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()
+    @app.post("/api/kitchen/{order_id}/next")
+    def advance(order_id: int, user: sqlite3.Row = Depends(require("cuisine"))):
+        o = conn.execute("SELECT status FROM orders WHERE id = ? AND restaurant_id = ?",
+                         (order_id, user["restaurant_id"])).fetchone()
         if not o or o["status"] not in KITCHEN_FLOW:
             raise HTTPException(400, "Commande inexistante ou non payée")
         new = KITCHEN_FLOW[o["status"]]
@@ -282,36 +416,85 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"order_id": order_id, "status": new}
 
     # --- Tableau de bord du patron -----------------------------------------
-    @app.get("/api/dashboard", dependencies=[Depends(require())])
-    def dashboard():
-        """Chiffres du jour (UTC) : uniquement les commandes payées."""
-        paid = "status != 'en_attente_paiement' AND date(paid_at) = date('now')"
-        tot = conn.execute(
-            f"SELECT COALESCE(SUM(total),0) AS revenue, COUNT(*) AS orders FROM orders WHERE {paid}"
-        ).fetchone()
-        methods = conn.execute(
-            f"SELECT payment_method, SUM(total) AS t FROM orders WHERE {paid} GROUP BY payment_method"
-        ).fetchall()
+    @app.get("/api/dashboard")
+    def dashboard(user: sqlite3.Row = Depends(require())):
+        """Chiffres du jour (UTC) de CE restaurant : uniquement les commandes payées."""
+        rid = user["restaurant_id"]
+        paid = "restaurant_id = ? AND status != 'en_attente_paiement' AND date(paid_at) = date('now')"
+        tot = conn.execute(f"SELECT COALESCE(SUM(total),0) AS revenue, COUNT(*) AS orders "
+                           f"FROM orders WHERE {paid}", (rid,)).fetchone()
+        methods = conn.execute(f"SELECT payment_method, SUM(total) AS t FROM orders WHERE {paid} "
+                               "GROUP BY payment_method", (rid,)).fetchall()
         top = conn.execute(
             "SELECT i.name, SUM(i.qty) AS qty, SUM(i.qty * i.price) AS amount "
             "FROM order_items i JOIN orders o ON o.id = i.order_id "
-            "WHERE o.status != 'en_attente_paiement' AND date(o.paid_at) = date('now') "
-            "GROUP BY i.name ORDER BY qty DESC LIMIT 5").fetchall()
-        pending = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status='en_attente_paiement'").fetchone()[0]
+            "WHERE o.restaurant_id = ? AND o.status != 'en_attente_paiement' "
+            "AND date(o.paid_at) = date('now') GROUP BY i.name ORDER BY qty DESC LIMIT 5", (rid,)).fetchall()
+        pending = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? "
+                               "AND status='en_attente_paiement'", (rid,)).fetchone()[0]
         cashiers = conn.execute(
             "SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS total FROM orders o "
-            "JOIN users u ON u.id = o.cash_by WHERE o.payment_method='cash' "
-            "AND date(o.paid_at) = date('now') GROUP BY u.name ORDER BY u.name").fetchall()
-        return {"cash_by_cashier": [dict(r) for r in cashiers], "revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
+            "JOIN users u ON u.id = o.cash_by WHERE o.restaurant_id = ? AND o.payment_method='cash' "
+            "AND date(o.paid_at) = date('now') GROUP BY u.name ORDER BY u.name", (rid,)).fetchall()
+        return {"revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
+                "cash_by_cashier": [dict(r) for r in cashiers],
                 "by_method": {m["payment_method"]: m["t"] for m in methods},
                 "top_items": [dict(r) for r in top]}
 
-    # --- Pages web du personnel --------------------------------------------
+    # --- Plateforme (administrateur : toi) ---------------------------------
+    @app.post("/api/admin/restaurants")
+    def create_restaurant(body: RestaurantIn, _: sqlite3.Row = Depends(require_admin)):
+        try:
+            cur = conn.execute("INSERT INTO restaurants(slug, name) VALUES (?, ?)", (body.slug, body.name))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Cette adresse (slug) est déjà prise")
+        rid = cur.lastrowid
+        salt, digest = hash_password(body.patron_password)
+        conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
+                     (rid, body.patron_name, salt, digest))
+        add_cards(rid, body.cards)
+        if body.demo_menu:
+            conn.executemany("INSERT INTO menu_items(restaurant_id, name, price) VALUES (?,?,?)",
+                             [(rid, n, p) for n, p in DEMO_MENU])
+        conn.commit()
+        return {"id": rid, "slug": body.slug, "url": f"/r/{body.slug}/patron"}
+
+    @app.get("/api/admin/restaurants")
+    def list_restaurants(_: sqlite3.Row = Depends(require_admin)):
+        rows = conn.execute(
+            "SELECT r.id, r.slug, r.name, r.active, r.created_at, "
+            "(SELECT COUNT(*) FROM users u WHERE u.restaurant_id = r.id AND u.active = 1) AS users, "
+            "(SELECT COUNT(*) FROM orders o WHERE o.restaurant_id = r.id AND o.status != 'en_attente_paiement') AS paid_orders "
+            "FROM restaurants r ORDER BY r.created_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def set_restaurant_active(rid: int, active: int):
+        cur = conn.execute("UPDATE restaurants SET active = ? WHERE id = ?", (active, rid))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Restaurant introuvable")
+        conn.commit()
+        return {"ok": True}
+
+    @app.post("/api/admin/restaurants/{rid}/suspend")
+    def suspend_restaurant(rid: int, _: sqlite3.Row = Depends(require_admin)):
+        return set_restaurant_active(rid, 0)
+
+    @app.post("/api/admin/restaurants/{rid}/activate")
+    def activate_restaurant(rid: int, _: sqlite3.Row = Depends(require_admin)):
+        return set_restaurant_active(rid, 1)
+
+    # --- Pages web ------------------------------------------------------------
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
-    for name in ("cuisine", "caisse", "patron", "comptes"):
-        app.add_api_route(f"/{name}", (lambda n=name: FileResponse(STATIC / f"{n}.html")),
-                          methods=["GET"], include_in_schema=False)
+
+    @app.get("/r/{slug}/{page}", include_in_schema=False)
+    def staff_page(slug: str, page: str):
+        if page not in PAGES:
+            raise HTTPException(404)
+        return FileResponse(STATIC / f"{page}.html")
+
+    @app.get("/admin", include_in_schema=False)
+    def admin_page():
+        return FileResponse(STATIC / "admin.html")
 
     return app
 
