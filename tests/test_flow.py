@@ -77,3 +77,22 @@ def test_webhook_requires_valid_signature(app):
 
 def test_staff_endpoints_need_key(app):
     assert phone(app).get("/api/kitchen").status_code == 401
+
+
+def test_cash_client_goes_through_the_cashier(app):
+    c = phone(app)
+    c.get("/c/tok7")
+    oid = c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 2}]}).json()["order_id"]
+    pend = c.get("/api/cashier/pending", headers=STAFF).json()
+    assert pend[0]["card_number"] == 7 and pend[0]["total"] == 7000
+    assert c.get("/api/kitchen", headers=STAFF).json() == []  # pas encore payé
+    assert c.post(f"/api/cashier/{oid}/cash", headers=STAFF).json()["status"] == "payee"
+    assert len(c.get("/api/kitchen", headers=STAFF).json()) == 1
+    assert c.get("/api/cashier/pending", headers=STAFF).json() == []
+    assert c.post(f"/api/cashier/{oid}/cash", headers=STAFF).status_code == 400  # pas deux fois
+
+
+def test_cashier_endpoints_need_staff_key(app):
+    c = phone(app)
+    assert c.get("/api/cashier/pending").status_code == 401
+    assert c.post("/api/cashier/1/cash").status_code == 401  # un client ne peut pas se déclarer payé

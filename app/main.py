@@ -94,10 +94,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return dict(row)
 
     # --- Paiement -----------------------------------------------------------
-    def mark_paid(order_id: int) -> bool:
+    def mark_paid(order_id: int, method: str) -> bool:
         cur = conn.execute(
-            "UPDATE orders SET status='payee', paid_at=datetime('now') "
-            "WHERE id=? AND status='en_attente_paiement'", (order_id,))
+            "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=? "
+            "WHERE id=? AND status='en_attente_paiement'", (method, order_id))
         conn.commit()
         return cur.rowcount == 1
 
@@ -109,7 +109,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not hmac.compare_digest(x_signature, expected):
             raise HTTPException(401, "Signature invalide")
         data = json.loads(raw)
-        if data.get("status") == "success" and mark_paid(int(data["order_id"])):
+        if data.get("status") == "success" and mark_paid(int(data["order_id"]), "mobile_money"):
             return {"ok": True}
         return {"ok": False}
 
@@ -117,7 +117,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
         @app.post("/api/dev/pay/{order_id}")
         def simulate_pay(order_id: int):
             """Simule un paiement réussi (désactivé hors ENV=dev)."""
-            return {"ok": mark_paid(order_id)}
+            return {"ok": mark_paid(order_id, "dev")}
+
+    # --- Caisse (paiement en espèces) ---------------------------------------
+    @app.get("/api/cashier/pending", dependencies=[Depends(staff)])
+    def pending_orders():
+        """Commandes pas encore payées : le caissier retrouve celle du client."""
+        rows = conn.execute(
+            "SELECT id, card_number, total, created_at FROM orders "
+            "WHERE status='en_attente_paiement' ORDER BY created_at").fetchall()
+        return [dict(r) for r in rows]
+
+    @app.post("/api/cashier/{order_id}/cash", dependencies=[Depends(staff)])
+    def pay_cash(order_id: int):
+        """Le caissier a encaissé les espèces : la commande part en cuisine."""
+        if not mark_paid(order_id, "cash"):
+            raise HTTPException(400, "Commande introuvable ou déjà payée")
+        return {"order_id": order_id, "status": "payee"}
 
     # --- Cuisine / personnel -----------------------------------------------
     @app.get("/api/kitchen", dependencies=[Depends(staff)])

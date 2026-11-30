@@ -5,7 +5,7 @@ Commande par QR code pour restaurant. **Aucune commande n'arrive en cuisine tant
 ## Principe
 1. Des cartes QR numérotées sont dans une boîte à l'entrée. Carte dans la boîte = libre, carte sur une table = occupée. Le logiciel ne suit pas l'état des cartes : la boîte fait foi.
 2. Le client prend une carte, s'assoit, la scanne et choisit ses plats : la commande passe en `en_attente_paiement`.
-3. Le paiement est confirmé (webhook signé HMAC) : la commande passe en `payee` et apparaît en cuisine.
+3. Le paiement est confirmé : la commande passe en `payee` et apparaît en cuisine. Deux façons : Mobile Money (webhook signé HMAC) ou espèces (le caissier voit les commandes en attente et valide l'encaissement).
 4. Cuisine : `payee` -> `en_preparation` -> `prete` -> `servie`.
 5. Le serveur apporte le plat à la table de la carte indiquée à l'écran cuisine.
 6. Le client part : la carte retourne dans la boîte. Rien à faire dans le logiciel.

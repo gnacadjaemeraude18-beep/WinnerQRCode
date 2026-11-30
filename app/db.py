@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS orders (
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
     status      TEXT NOT NULL DEFAULT 'en_attente_paiement',
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    paid_at     TEXT
+    paid_at     TEXT,
+    payment_method TEXT               -- mobile_money | cash | dev
 );
 CREATE TABLE IF NOT EXISTS order_items (
     order_id INTEGER NOT NULL REFERENCES orders(id),
