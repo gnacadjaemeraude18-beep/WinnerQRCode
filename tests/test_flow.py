@@ -561,3 +561,38 @@ def test_nothing_is_credited_to_the_cashier_until_the_client_has_typed_the_code(
     d = patron.get("/api/dashboard").json()
     assert d["cash_by_cashier"] == [{"name": "awa", "orders": 1, "total": 7000}]  # et seulement maintenant, c'est crédité
     assert patron.get("/api/history/orders", params={"day": day}).json()[0]["cashier"] == "awa"
+
+
+# --- Encaissement par erreur : annulation ----------------------------------------------------
+
+def test_a_mistaken_encaisser_can_be_undone_before_the_client_types_the_code(app):
+    awa, koffi, patron, c = (login(app, "bobo", "awa"), login(app, "bobo", "koffi"),
+                             login(app, "bobo", "patron"), web(app))
+    oid = order(c, "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})
+    old = awa.post(f"/api/cashier/{oid}/receive").json()["code"]                   # clic par erreur
+    assert awa.get("/api/cashier/pending").json()[0]["can_undo"] is True            # il voit le bouton d'annulation
+    assert koffi.get("/api/cashier/pending").json()[0]["can_undo"] is False         # pas un collègue
+    assert koffi.post(f"/api/cashier/{oid}/undo-receive").status_code == 403
+    assert awa.post(f"/api/cashier/{oid}/undo-receive").json()["status"] == "en_attente_paiement"
+    row = awa.get("/api/cashier/pending").json()[0]
+    assert row["code"] is None and row["received_by"] is None and row["can_undo"] is False   # redevenue « à encaisser »
+    assert c.get(f"/api/orders/{oid}").json()["cash_received"] is False
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": old}).status_code == 400  # l'ancien code ne sert plus
+    assert awa.post(f"/api/cashier/{oid}/undo-receive").status_code == 400                    # rien à annuler
+    # le client peut de nouveau changer d'avis, et un collègue peut reprendre la commande
+    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 200
+    c.post(f"/api/orders/{oid}/payment", json={"payment": "cash"})
+    assert cash(koffi, oid).status_code == 200
+    assert patron.get("/api/dashboard").json()["cash_by_cashier"] == [{"name": "koffi", "orders": 1, "total": 3500}]
+
+
+def test_undo_is_impossible_once_the_order_went_to_the_kitchen_and_patron_can_undo(app):
+    awa, patron, chef, c = login(app, "mama", "awa"), login(app, "mama", "patron"), login(app, "mama", "chef"), web(app)
+    oid = order(c, "tok-mama")
+    awa.post(f"/api/cashier/{oid}/receive")
+    assert patron.get("/api/cashier/pending").json()[0]["can_undo"] is True          # le patron peut aussi annuler
+    assert patron.post(f"/api/cashier/{oid}/undo-receive").status_code == 200
+    assert cash(awa, oid).status_code == 200                                           # parcours complet, cette fois sans erreur
+    assert awa.post(f"/api/cashier/{oid}/undo-receive").status_code == 400             # trop tard : déjà en cuisine
+    assert len(chef.get("/api/kitchen").json()) == 1                                   # et la cuisine n'a rien perdu
+    assert login(app, "bobo", "awa").post(f"/api/cashier/{oid}/undo-receive").status_code == 404   # un autre restaurant : rien

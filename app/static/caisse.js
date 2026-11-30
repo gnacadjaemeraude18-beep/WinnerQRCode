@@ -21,6 +21,17 @@ async function newCode(o, btn) {
   await load().catch(() => {});
 }
 
+async function undo(o, btn) {
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1"; btn.textContent = "Confirmer l'annulation ?";
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = "Annuler l'encaissement"; } }, 4000);
+    return;
+  }
+  delete btn.dataset.armed; btn.disabled = true;
+  try { await post(`/api/cashier/${o.id}/undo-receive`); note = ""; } catch (e) { note = e.message; }
+  await load().catch(() => {});
+}
+
 function card(o) {
   const c = el("div", "card");
   c.append(el("h2", "", `Carte ${o.card_number}`), el("div", "", fcfa(o.total)));
@@ -32,7 +43,12 @@ function card(o) {
     c.append(el("div", "muted", "Donnez ce code au client, il le tape sur son téléphone :"));
     c.append(el("div", "bigcode", o.code.split("").join(" ")));
     c.append(el("div", "muted", "En attente de sa saisie…"));
-    const b = el("button", "small", "Nouveau code"); b.onclick = () => newCode(o, b); c.append(b);
+    const row = el("div"); row.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+    const b = el("button", "small", "Nouveau code"); b.onclick = () => newCode(o, b); row.append(b);
+    if (o.can_undo) {  // erreur de clic : deux clics aussi, pour ne pas annuler par erreur
+      const u = el("button", "small danger", "Annuler l'encaissement"); u.onclick = () => undo(o, u); row.append(u);
+    }
+    c.append(row);
   }
   return c;
 }

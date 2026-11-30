@@ -455,10 +455,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         qu'une fois les espèces encaissées : c'est le caissier qui le communique au client."""
         rows = conn.execute(
             "SELECT o.id, o.card_number, o.total, o.created_at, o.cash_received_at, o.cash_code AS code, "
-            "u.name AS received_by FROM orders o LEFT JOIN users u ON u.id = o.cash_received_by "
+            "u.name AS received_by, (o.cash_received_by = ?) AS mine "
+            "FROM orders o LEFT JOIN users u ON u.id = o.cash_received_by "
             "WHERE o.restaurant_id = ? AND o.status = 'en_attente_paiement' AND o.pay_choice = 'cash' "
-            "ORDER BY o.created_at", (user["restaurant_id"],)).fetchall()
-        return [dict(r) for r in rows]
+            "ORDER BY o.created_at", (user["id"], user["restaurant_id"])).fetchall()
+        out = []
+        for r in rows:
+            r = dict(r)
+            # Annuler un encaissement : celui qui l'a fait, ou le patron.
+            r["can_undo"] = r["code"] is not None and (bool(r.pop("mine")) or user["role"] == "patron")
+            out.append(r)
+        return out
 
     def give_code(order_id: int, user: sqlite3.Row, renew: bool) -> str:
         """Crée (ou renouvelle) le code de la commande. Le code est unique parmi les commandes en attente."""
@@ -502,6 +509,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not code:
             raise HTTPException(400, "Déjà encaissée par un autre caissier")
         return {"order_id": order_id, "card_number": o["card_number"], "total": o["total"], "code": code}
+
+    @app.post("/api/cashier/{order_id}/undo-receive")
+    def undo_receive(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
+        """Clic d'encaissement par erreur : la commande redevient « en attente », sans code.
+        Possible tant que le client n'a pas validé son code. Réservé à celui qui a encaissé, et au patron."""
+        o = conn.execute("SELECT status, cash_received_by FROM orders WHERE id = ? AND restaurant_id = ?",
+                         (order_id, user["restaurant_id"])).fetchone()
+        if not o:
+            raise HTTPException(404, "Commande introuvable")
+        if o["status"] != "en_attente_paiement":
+            raise HTTPException(400, "Déjà envoyée en cuisine : impossible d'annuler")
+        if o["cash_received_by"] is None:
+            raise HTTPException(400, "Cette commande n'a pas été encaissée")
+        if o["cash_received_by"] != user["id"] and user["role"] != "patron":
+            raise HTTPException(403, "Seul le caissier qui a encaissé, ou le patron, peut annuler")
+        with tx():
+            cur = conn.execute(
+                "UPDATE orders SET cash_received_by = NULL, cash_received_at = NULL, cash_code = NULL, code_tries = 0 "
+                "WHERE id = ? AND status = 'en_attente_paiement' AND cash_received_by IS NOT NULL", (order_id,))
+        if cur.rowcount != 1:  # le client a validé son code à l'instant
+            raise HTTPException(400, "Déjà envoyée en cuisine : impossible d'annuler")
+        return {"order_id": order_id, "status": "en_attente_paiement"}
 
     @app.post("/api/cashier/{order_id}/new-code")
     def new_cash_code(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):

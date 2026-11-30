@@ -19,7 +19,7 @@ Une seule base, chaque donnée porte son `restaurant_id`. Le restaurant est touj
 |---|---|---|
 | `admin` (plateforme) | `/admin` | Crée, suspend, réactive des restaurants. N'a pas accès aux données d'un restaurant. |
 | `patron` | `/r/<slug>/patron` | Tout dans son restaurant : chiffres du jour, historique, menu, cartes QR, comptes |
-| `caissier` | `/r/<slug>/caisse` | Voir **seulement** les commandes dont le client a choisi les espèces. Il appuie sur « Encaisser » (nom enregistré), puis donne au client le code qui s'affiche. Plusieurs caissiers possibles : une commande ne peut être encaissée qu'une fois, et le second est informé de qui l'a fait. |
+| `caissier` | `/r/<slug>/caisse` | Voir **seulement** les commandes dont le client a choisi les espèces. Il appuie sur « Encaisser » (nom enregistré), puis donne au client le code qui s'affiche. Un clic par erreur s'annule (« Annuler l'encaissement », réservé à lui et au patron) tant que le client n'a pas tapé son code. Plusieurs caissiers possibles : une commande ne peut être encaissée qu'une fois, et le second est informé de qui l'a fait. |
 | `cuisine` | `/r/<slug>/cuisine` | Commandes payées, les faire avancer |
 
 Un restaurant suspendu : son personnel est déconnecté aussitôt et ses clients ne peuvent plus scanner ni commander.
