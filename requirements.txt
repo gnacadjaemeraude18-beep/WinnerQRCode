@@ -1,8 +1,10 @@
-# Versions testées. Mettre à jour volontairement (et relancer pytest), jamais « à l'aveugle ».
-fastapi==0.165.0
-uvicorn==0.54.0
-qrcode[pil]==8.2
-pillow==13.0.0.post1
-httpx==0.29.0
-cryptography==50.0.1
-pytest==9.1.1
+# Dépendances de l'application (installées aussi dans l'image Docker).
+# Plages de versions compatibles plutôt que des versions exactes : une version exacte propre à une machine
+# peut ne pas exister ailleurs. Versions avec lesquelles les tests passent : fastapi 0.165, uvicorn 0.54,
+# qrcode 8.2, pillow 13.0, httpx 0.29, cryptography 50.0.
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+qrcode[pil]>=8,<9
+pillow>=11,<14
+httpx>=0.27,<1
+cryptography>=43,<52

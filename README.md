@@ -52,7 +52,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 ## Démarrer
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt            # pour lancer aussi les tests : pip install -r requirements-dev.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
 pytest                                           # 117 tests
