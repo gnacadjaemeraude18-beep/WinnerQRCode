@@ -1,0 +1,118 @@
+# Architecture technique
+
+## Vue d'ensemble
+
+Une seule application **FastAPI** (Python) et une base **SQLite** servent tous les restaurants. Les pages du personnel sont du HTML et du JavaScript simples, servis par la même application, sans outil de build.
+
+```
+Téléphone du client ──┐
+Page /caisse ─────────┤
+Page /cuisine ────────┼──▶  API FastAPI  ──▶  SQLite (restaurants, cartes, menu,
+Page /patron … ───────┤        │                      commandes, comptes, sessions)
+Page /admin ──────────┘        ▲
+                               │ webhook signé (HMAC)
+                         Opérateur Mobile Money
+```
+
+## Isolation entre restaurants
+
+Chaque donnée porte un `restaurant_id` (cartes, menu, commandes, comptes). Règle d'or : **le restaurant n'est jamais fourni par le navigateur**.
+
+- Personnel : il vient de la **session** (cookie) → compte → restaurant.
+- Client : il vient de la **carte scannée** (jeton secret) → restaurant.
+- Toute requête qui touche une donnée précise (une commande, un compte, un plat) filtre aussi par ce restaurant. Un identifiant d'un autre restaurant donne « introuvable ».
+- L'administrateur de la plateforme n'a **pas** de restaurant : il n'accède à aucune donnée de restaurant.
+- Un restaurant suspendu coupe ses sessions et bloque le scan de ses cartes.
+
+Des tests essaient de franchir la frontière : encaisser, avancer, lire, modifier ou désactiver quelque chose d'un autre restaurant.
+
+## Données
+
+| Table | Contenu |
+|---|---|
+| `restaurants` | adresse (`slug`), nom, actif ou suspendu |
+| `users` | compte (`admin`, `patron`, `caissier`, `cuisine`), mot de passe haché, rattaché à un restaurant (sauf `admin`) |
+| `sessions` | jetons de session (seule l'empreinte est stockée) |
+| `cards` | numéro et jeton secret du QR, par restaurant. Aucun état. |
+| `menu_items` | plats : nom, prix entier en FCFA, disponible ou non |
+| `orders` | commande : carte, téléphone, total, statut, moyen de paiement choisi, caissier qui a pris les espèces, code et essais |
+| `order_items` | lignes d'une commande (nom et prix copiés au moment de la commande) |
+
+## Statuts et paiement
+
+`en_attente_paiement` → `payee` → `en_preparation` → `prete` → `servie`
+
+Le passage à `payee` est le seul qui ouvre la cuisine. Il arrive de deux façons :
+
+- **Mobile Money** : webhook de l'opérateur, signature HMAC vérifiée.
+- **Espèces** : `receive` (le caissier prend l'argent, un code est créé) puis `confirm-cash` (le client tape le code). Le paiement est alors attribué **au caissier**, pas au client.
+
+Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Avant, la commande n'apparaît ni en cuisine, ni dans les chiffres, ni dans l'historique.
+
+## Routes
+
+**Client** (cookies posés par le scan de la carte)
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET | `/c/{jeton}` | Scan d'une carte : retient la carte et identifie le téléphone |
+| GET | `/api/menu` | Menu du restaurant de la carte |
+| POST | `/api/orders` | Créer une commande (`lines`, `payment` = `cash` ou `mobile_money`) |
+| GET | `/api/orders/{id}` | Suivre sa commande (`status`, `payment`, `cash_received`) |
+| POST | `/api/orders/{id}/payment` | Changer de moyen de paiement (avant paiement, avant encaissement) |
+| POST | `/api/orders/{id}/confirm-cash` | Taper le code du caissier : lance la cuisine |
+
+`cash_received` passe à vrai quand le caissier a pris les espèces : c'est le signal pour afficher la zone de saisie du code.
+
+**Paiement**
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| POST | `/api/payments/webhook` | Confirmation de l'opérateur (en-tête `X-Signature`) |
+| POST | `/api/dev/pay/{id}` | Paiement simulé, **seulement** si `ENV=dev` |
+
+**Session**: `POST /api/login` (restaurant, nom, mot de passe), `POST /api/logout`, `GET /api/me`.
+
+**Caissier**
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET | `/api/cashier/pending` | Clients en espèces en attente (le code n'apparaît qu'après encaissement) |
+| POST | `/api/cashier/{id}/receive` | Encaisser : enregistre le caissier, crée le code |
+| POST | `/api/cashier/{id}/new-code` | Nouveau code (client bloqué ou code oublié) |
+| POST | `/api/cashier/{id}/undo-receive` | Annuler un encaissement par erreur (lui ou le patron, avant la saisie du code) |
+
+**Cuisine**: `GET /api/kitchen` (commandes payées), `POST /api/kitchen/{id}/next` (statut suivant).
+
+**Patron** (aussi accessible aux autres rôles pour les routes ci-dessus)
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET | `/api/dashboard` | Chiffres du jour |
+| GET | `/api/history?start=&end=` | Résumé jour par jour, 92 jours maximum |
+| GET | `/api/history/orders?day=` | Détail des commandes d'un jour |
+| GET, POST, PATCH | `/api/menu/items`, `/api/menu/items/{id}` | Gérer le menu |
+| GET, POST | `/api/cards`, `/api/cards/{n}/qr.png` | Cartes QR du restaurant |
+| GET, POST | `/api/users`, `/api/users/{id}/deactivate`, `/reactivate`, `/password` | Comptes de l'équipe |
+
+**Plateforme** : `GET` et `POST /api/admin/restaurants`, `POST /api/admin/restaurants/{id}/suspend` et `/activate`.
+
+**Pages** : `/admin`, `/r/{restaurant}/{cuisine|caisse|patron|historique|menu|cartes|comptes}`.
+
+## Décisions de conception
+
+- **La boîte de cartes fait foi.** Pas d'état « libre / occupée » dans le logiciel : moins de pannes, rien à rendre dans le système.
+- **Pas de paiement, pas de cuisine**, et pas de crédit au caissier avant la saisie du code par le client.
+- **Le caissier ne voit que les clients en espèces.** Le moyen de paiement est choisi par le client à la commande.
+- **Le code n'apparaît qu'après « Encaisser »**, pour garder la trace de qui a pris l'argent.
+- **Pas de rôle « serveur »** dans cette version : la cuisine marque « servie ».
+- **Pas de journal d'activité** retenu pour l'instant ; l'historique garde le caissier de chaque encaissement.
+- **Caractères du code** : majuscules et chiffres, sans `0`, `O`, `1`, `I`, `L` (le code se lit à voix haute et se recopie).
+
+## Limites connues
+
+- **Pas de migration de base** : un changement de schéma oblige à repartir d'une base neuve.
+- **Secret de webhook unique** (`PAYMENT_SECRET`) : à terme, un par restaurant, lié à son compte marchand.
+- **Un seul processus** : les compteurs d'essais de connexion sont en mémoire, SQLite est en mode WAL avec une connexion par fil d'exécution. Au-delà d'un processus, il faudra une base serveur et un stockage partagé pour ces compteurs.
+- Le jour des chiffres est compté avec `TZ_OFFSET_HOURS` (un décalage fixe, sans heure d'été).
+- Un encaissement dont le client ne tape jamais le code reste « en attente » : il n'est pas compté, et le patron ne voit qu'un nombre de commandes en attente.

@@ -1,46 +1,111 @@
-# WinnerQRCode (SaaS)
+# WinnerQRCode
 
-Plateforme de commande par QR code pour restaurants. Plusieurs restaurants, isolés les uns des autres, sur le même système.
-**Aucune commande n'arrive en cuisine tant qu'elle n'est pas payée.**
+**SaaS de commande par QR code pour restaurants**, pensé pour le Bénin.
+Le client commande et paie depuis son téléphone ; la cuisine ne reçoit **que les commandes payées**.
 
-## Principe (pour un restaurant)
-1. Des cartes QR numérotées sont dans une boîte à l'entrée. Carte dans la boîte = libre, carte sur une table = occupée. Le logiciel ne suit pas l'état des cartes : la boîte fait foi.
-2. Le client prend une carte, s'assoit, la scanne, choisit ses plats **et son moyen de paiement (espèces ou Mobile Money)** : la commande passe en `en_attente_paiement`. Il peut changer d'avis tant qu'il n'a pas payé (`POST /api/orders/{id}/payment`).
-3. Le paiement est confirmé : la commande passe en `payee` et apparaît en cuisine. Deux façons :
-   - **Mobile Money** : l'opérateur confirme par un webhook signé HMAC.
-   - **Espèces** : le client donne l'argent au caissier, qui appuie sur « Encaisser » (son nom est gardé). Un **code de 4 caractères** s'affiche chez le caissier, qui le donne au client. Le client le tape sur son téléphone : **c'est cette saisie qui envoie la commande en cuisine**. 5 essais faux maximum, puis le caissier donne un nouveau code.
-4. Cuisine : `payee` -> `en_preparation` -> `prete` -> `servie`. Le serveur apporte le plat à la table de la carte.
-5. Le client part : la carte retourne dans la boîte. Rien à faire dans le logiciel.
+Chaque restaurant est un espace isolé : son menu, ses cartes QR, son équipe, ses chiffres. Une seule installation sert tous les restaurants clients.
 
-## Plusieurs restaurants (SaaS)
-Une seule base, chaque donnée porte son `restaurant_id`. Le restaurant est toujours déduit de la **session** du personnel ou de la **carte scannée** par le client, jamais d'un identifiant envoyé par le navigateur. Des tests vérifient qu'un restaurant ne peut ni lire ni modifier les données d'un autre.
+## L'idée en cinq points
 
-| Compte | Où | Ce qu'il fait |
+1. **Cartes QR dans une boîte.** À l'entrée, une boîte contient des cartes numérotées, chacune avec son QR code. Le client en prend une, s'assoit et la scanne. Carte dans la boîte = libre, sur une table = occupée : la boîte fait foi, le logiciel ne suit pas l'état des cartes.
+2. **Le client choisit son moyen de paiement** en commandant : **espèces** ou **Mobile Money**.
+3. **Pas de paiement, pas de cuisine.** Une commande reste invisible en cuisine tant qu'elle n'est pas payée.
+4. **Espèces : un code d'encaissement.** Le caissier prend l'argent et appuie sur « Encaisser » ; un code de 4 caractères s'affiche, qu'il donne au client. Le client le tape sur son téléphone : c'est cette saisie qui envoie la commande en cuisine, et c'est à ce moment seulement que l'encaissement est crédité au caissier.
+5. **Plusieurs restaurants, plusieurs caissiers.** Les données de chaque restaurant sont isolées (des tests le vérifient). Chaque caissier a son compte, et chaque encaissement porte son nom.
+
+## Parcours d'une commande en espèces
+
+```mermaid
+sequenceDiagram
+    participant C as Client (téléphone)
+    participant A as API
+    participant K as Caissier
+    participant U as Cuisine
+    C->>A: scanne sa carte, commande (paiement : espèces)
+    A-->>C: commande « en attente de paiement » (invisible en cuisine)
+    C->>K: donne les espèces
+    K->>A: « Encaisser » (son nom est enregistré)
+    A-->>K: code à 4 caractères
+    K->>C: donne le code
+    C->>A: tape le code
+    A->>U: commande payée : elle apparaît en cuisine
+    Note over A: l'encaissement est crédité au caissier à cet instant
+```
+
+**Mobile Money** : le client paie avec son téléphone, l'opérateur confirme au système par un webhook signé (HMAC), la commande passe en `payée`. La caisse n'est jamais concernée.
+
+Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` → `prete` → `servie`.
+
+## Qui fait quoi
+
+| Compte | Page | Rôle |
 |---|---|---|
-| `admin` (plateforme) | `/admin` | Crée, suspend, réactive des restaurants. N'a pas accès aux données d'un restaurant. |
-| `patron` | `/r/<slug>/patron` | Tout dans son restaurant : chiffres du jour, historique, menu, cartes QR, comptes |
-| `caissier` | `/r/<slug>/caisse` | Voir **seulement** les commandes dont le client a choisi les espèces. Il appuie sur « Encaisser » (nom enregistré), puis donne au client le code qui s'affiche. Un clic par erreur s'annule (« Annuler l'encaissement », réservé à lui et au patron) tant que le client n'a pas tapé son code. Plusieurs caissiers possibles : une commande ne peut être encaissée qu'une fois, et le second est informé de qui l'a fait. |
-| `cuisine` | `/r/<slug>/cuisine` | Commandes payées, les faire avancer |
+| **Administrateur** (la plateforme) | `/admin` | Crée, suspend et réactive des restaurants. N'a **pas** accès à leurs données. |
+| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, `menu`, `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
+| **Caissier** (plusieurs possibles) | `/r/<restaurant>/caisse` | Voit **seulement** les clients qui paient en espèces. Encaisse, donne le code, peut annuler un clic par erreur (lui ou le patron) tant que le client n'a pas tapé son code. |
+| **Cuisine** | `/r/<restaurant>/cuisine` | Voit les commandes payées, les fait avancer : commencer, prête, servie. |
+| **Client** (sans compte) | aucune page fournie | Scanne sa carte, commande, paie, tape son code. L'API est prête, l'écran reste à construire. |
 
-Un restaurant suspendu : son personnel est déconnecté aussitôt et ses clients ne peuvent plus scanner ni commander.
+Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus recevoir de commandes, sans toucher aux autres.
 
-## Lancer
-    pip install -r requirements.txt
-    python -m tools.create_admin NOM           # le compte plateforme (une fois)
-    BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-    pytest
+## Démarrer
 
-1. Ouvrir `/admin`, se connecter, créer un restaurant (nom, adresse, patron, nombre de cartes).
-2. Le patron ouvre `/r/<adresse>/patron`, puis ajoute son menu (`Menu`), imprime ses cartes (`Cartes QR`) et crée son équipe (`Comptes`).
+```bash
+pip install -r requirements.txt
+python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
+BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
+pytest                                           # 42 tests
+```
 
-Variables : `PAYMENT_SECRET`, `DB_PATH`, `TZ_OFFSET_HOURS` (heure locale pour « le jour », 1 par défaut = Bénin), `BASE_URL` (adresse publique mise dans les QR), `ENV` (`dev` active `/api/dev/pay/{id}`, à mettre sur `prod` en production).
-La base est un fichier SQLite en mode WAL. Pas de migration : en cas de changement de schéma, repartir d'une base neuve (phase de développement).
+1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
+2. Le patron ouvre `/r/<adresse>/patron`, ajoute son **menu**, imprime ses **cartes QR** et crée son **équipe**.
+3. Chaque employé se connecte sur la page de son rôle avec son nom et son mot de passe.
 
-## Historique (patron)
-Page `/r/<slug>/historique` : période au choix (aujourd'hui, 7 jours, 30 jours, ce mois, ou dates libres, 92 jours max), totaux, résumé jour par jour avec les espèces de chaque caissier, plats les plus vendus, et le détail des commandes d'un jour (heure, carte, plats, moyen de paiement, caissier, montant). Les jours se comptent en heure locale.
+### Configuration
 
-## Reste à faire
-- [ ] Paiement Mobile Money réel, un compte marchand par restaurant (via un agrégateur), secret de webhook par restaurant
-- [ ] Hébergement : HTTPS, sauvegardes de la base, nom de domaine
-- [ ] Abonnement et facturation
-- [ ] Écran du client (hors périmètre pour l'instant, l'API est prête : `/c/<jeton>`, `/api/menu`, `/api/orders` avec `payment` = `cash` ou `mobile_money`, `/api/orders/{id}/confirm-cash` avec le code du caissier ; `GET /api/orders/{id}` indique `cash_received` : quand c'est vrai, afficher la zone de saisie du code)
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `DB_PATH` | Fichier de la base SQLite | `winnerqr.db` |
+| `BASE_URL` | Adresse publique inscrite dans les QR codes | adresse de la requête |
+| `PAYMENT_SECRET` | Secret de signature du webhook de paiement | `dev-payment-secret` (**à changer**) |
+| `TZ_OFFSET_HOURS` | Décalage horaire pour « le jour » (Bénin = UTC+1) | `1` |
+| `ENV` | `dev` active la route de paiement simulé ; **mettre `prod` en production** | `dev` |
+
+## Sécurité en bref
+
+- Le restaurant est toujours déduit de la **session** du personnel ou de la **carte scannée**, jamais d'un identifiant envoyé par le navigateur.
+- Mots de passe hachés (scrypt), session de 12 h, blocage 5 minutes après 5 échecs de connexion.
+- Les prix sont calculés côté serveur. Le webhook de paiement exige une signature HMAC.
+- Un code d'encaissement est unique parmi les commandes en attente, ne marche que pour sa commande et le téléphone du client qui l'a passée, et se bloque après 5 essais faux.
+- Aucune route ne modifie le montant, le statut ou le caissier d'une commande déjà enregistrée.
+
+## État du projet
+
+**Fait et testé (42 tests)** : multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+
+**Reste à faire**
+- [ ] Paiement Mobile Money réel via un agrégateur (au Bénin : MTN, Moov, Celtiis), avec un compte marchand et un secret de webhook **par restaurant**. Pour l'instant, le paiement est simulé en mode `dev`.
+- [ ] Hébergement : HTTPS, sauvegardes de la base, nom de domaine.
+- [ ] Migration de la base (aujourd'hui, un changement de schéma oblige à repartir d'une base neuve).
+- [ ] Abonnement et facturation des restaurants.
+- [ ] Écran du client.
+
+## Pour aller plus loin
+
+- [`docs/architecture.md`](docs/architecture.md) : données, isolation, liste complète des routes, décisions de conception, limites connues.
+
+## Structure du dépôt
+
+```
+app/
+  main.py        API, règles métier, isolation par restaurant
+  db.py          schéma SQLite (une connexion par thread)
+  auth.py        mots de passe et jetons de session
+  static/        pages du personnel (HTML + JavaScript, sans dépendance)
+tools/
+  create_admin.py   crée le compte administrateur de la plateforme
+tests/
+  test_flow.py      42 tests : parcours, rôles, isolation, concurrence
+docs/
+  architecture.md   documentation technique
+```
