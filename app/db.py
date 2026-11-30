@@ -83,6 +83,33 @@ CREATE TABLE IF NOT EXISTS orders (
 -- Un code n'est unique que parmi les commandes encore en attente d'un même restaurant.
 CREATE UNIQUE INDEX IF NOT EXISTS orders_pending_cash_code
     ON orders(restaurant_id, cash_code) WHERE status = 'en_attente_paiement' AND cash_code IS NOT NULL;
+-- Paiement en ligne : la clé secrète du restaurant est CHIFFRÉE (la clé de chiffrement n'est pas en base).
+CREATE TABLE IF NOT EXISTS payment_settings (
+    restaurant_id INTEGER PRIMARY KEY REFERENCES restaurants(id),
+    provider      TEXT NOT NULL,
+    mode          TEXT NOT NULL CHECK (mode IN ('sandbox','live')),
+    secret_enc    BLOB NOT NULL,
+    key_hint      TEXT NOT NULL,                -- les 4 derniers caractères, pour reconnaître la clé sans la révéler
+    enabled       INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- Une ligne par tentative de paiement en ligne. « paid_orphan » : argent reçu mais commande déjà réglée
+-- autrement, ou montant différent : à rembourser ou à régler à la main (jamais ignoré).
+CREATE TABLE IF NOT EXISTS payments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+    order_id      INTEGER NOT NULL REFERENCES orders(id),
+    provider      TEXT NOT NULL,
+    reference     TEXT NOT NULL,
+    pay_url       TEXT,
+    amount        INTEGER NOT NULL,
+    currency      TEXT NOT NULL DEFAULT 'XOF',
+    status        TEXT NOT NULL DEFAULT 'created' CHECK (status IN ('created','paid','failed','paid_orphan')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    checked_at    TEXT,
+    paid_at       TEXT,
+    UNIQUE (provider, reference)
+);
 CREATE TABLE IF NOT EXISTS order_items (
     order_id INTEGER NOT NULL REFERENCES orders(id),
     item_id  INTEGER NOT NULL REFERENCES menu_items(id),

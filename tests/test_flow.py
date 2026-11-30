@@ -698,8 +698,11 @@ def test_orders_never_paid_disappear_but_money_already_taken_is_kept(app):
 
 def _fresh_app(tmp_path, monkeypatch, **env):
     from app.db import connect
+    from app.secrets_box import generate_key
     for k, v in env.items():
         monkeypatch.setenv(k, v)
+    if env.get("ENV") == "prod":
+        monkeypatch.setenv("SECRETS_KEY", generate_key())    # obligatoire en production
     app = create_app(str(tmp_path / "x.db"))
     db = connect(app.state.db_path)
     db.execute("INSERT INTO restaurants(id, slug, name) VALUES (1,'mama','Mama')")
@@ -1232,3 +1235,333 @@ def test_a_hostile_dish_name_is_returned_as_plain_data(app):
     item = next(i for g in c.get("/api/client/menu").json()["categories"] for i in g["items"] if i["name"] == evil)
     assert item["description"] == evil                                                       # stocké et renvoyé tel quel, en JSON
     assert c.get("/api/client/menu").headers["content-type"].startswith("application/json")  # jamais interprété comme une page
+
+
+# --- Paiement en ligne : prêt à brancher, vérifié contre un FAUX service de paiement -----------------------
+
+SECRET = "sk_test_ABCDEFGHIJKLMNOP1234"
+
+
+class FakeProvider:
+    """Un service de paiement simulé : l'état de chaque transaction est piloté par le test."""
+    name = "fake"
+
+    def __init__(self):
+        self.tx, self.fail_create, self.fail_fetch, self.secrets_seen = {}, False, False, []
+
+    def __call__(self, mode):          # fabrique(mode) -> fournisseur
+        self.mode = mode
+        return self
+
+    def create_charge(self, secret, *, amount, description, return_url):
+        from app.payments import Charge, PaymentError
+        self.secrets_seen.append(secret)
+        if self.fail_create:
+            raise PaymentError("Le service de paiement ne répond pas")
+        ref = f"tx{len(self.tx) + 1}"
+        self.tx[ref] = {"state": "pending", "amount": amount, "currency": "XOF", "return_url": return_url}
+        return Charge(reference=ref, pay_url=f"https://pay.example/{ref}")
+
+    def fetch_status(self, secret, reference):
+        from app.payments import PaymentError, Status
+        if self.fail_fetch:
+            raise PaymentError("Le service de paiement ne répond pas")
+        t = self.tx[reference]
+        return Status(reference=reference, state=t["state"], amount=t["amount"], currency=t["currency"])
+
+    def check_key(self, secret):
+        from app.payments import PaymentError
+        if secret.startswith("bad"):
+            raise PaymentError("Clé refusée par le service de paiement")
+
+    def reference_from_webhook(self, payload):
+        return str(payload["id"]) if payload.get("id") else None
+
+    def approve(self, ref, **changes):
+        self.tx[ref].update(state="paid", **changes)
+
+
+@pytest.fixture
+def fake(app):
+    f = FakeProvider()
+    app.state.providers["fake"] = f
+    return f
+
+
+def _enable_online_payment(patron, **extra):
+    r = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": SECRET, "enabled": True, **extra})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _pay_flow(app, fake, total_lines=None):
+    """Un client commande en Mobile Money et démarre le paiement. Renvoie (client, id de commande, référence)."""
+    patron, c = login(app, "mama", "patron"), web(app)
+    _enable_online_payment(patron)
+    oid = order(c, "tok-mama", total_lines, pay="mobile_money")
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code == 200, r.text
+    return c, oid, r.json()["pay_url"].rsplit("/", 1)[1]
+
+
+def test_payment_keys_are_encrypted_and_never_returned(app, fake):
+    from app.db import connect
+    patron, awa, bobo = login(app, "mama", "patron"), login(app, "mama", "awa"), login(app, "bobo", "patron")
+    first = patron.get("/api/payments/settings").json()
+    assert first["configured"] is False and first["providers"] == ["fake", "fedapay"] and first["webhook_url"].endswith("/api/payments/webhook/mama")
+    saved = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": SECRET, "enabled": False}).json()
+    assert saved["configured"] and saved["key_hint"] == "1234" and saved["enabled"] is False
+    assert SECRET not in json.dumps(patron.get("/api/payments/settings").json()) and SECRET not in json.dumps(saved)   # jamais renvoyée
+    blob = connect(app.state.db_path).execute("SELECT secret_enc FROM payment_settings WHERE restaurant_id = 1").fetchone()[0]
+    assert SECRET.encode() not in bytes(blob) and SECRET[:10].encode() not in bytes(blob)                              # chiffrée en base
+    assert bobo.get("/api/payments/settings").json()["configured"] is False                                            # pas celle d'un autre restaurant
+    for call in (lambda: awa.get("/api/payments/settings"), lambda: awa.put("/api/payments/settings", json={"provider": "fake", "mode": "live", "secret_key": SECRET}),
+                 lambda: awa.delete("/api/payments/settings"), lambda: awa.post("/api/payments/settings/test")):
+        assert call().status_code == 403
+    assert web(app).get("/api/payments/settings").status_code == 401
+    assert login(app, None, "root").get("/api/payments/settings").status_code == 403                                   # même le propriétaire de la plateforme
+    for bad in ({"provider": "inconnu", "mode": "live", "secret_key": SECRET}, {"provider": "fake", "mode": "pirate", "secret_key": SECRET},
+                {"provider": "fake", "mode": "live", "secret_key": "court"}, {"provider": "fake", "mode": "live", "secret_key": "avec des espaces dedans!!"}):
+        assert patron.put("/api/payments/settings", json=bad).status_code in (400, 422), bad
+    assert patron.put("/api/payments/settings", json={"provider": "fake", "mode": "live"}).status_code == 400          # changer de mode exige la clé
+    assert patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "enabled": False}).json()["key_hint"] == "1234"   # garder la clé
+    assert patron.delete("/api/payments/settings").json()["configured"] is False
+
+
+def test_a_key_that_the_service_refuses_cannot_be_enabled(app, fake):
+    patron = login(app, "mama", "patron")
+    r = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": "bad_key_0123456789", "enabled": True})
+    assert r.status_code == 400 and "Activation refusée" in r.json()["detail"]
+    assert patron.get("/api/payments/settings").json()["configured"] is False                       # rien n'a été enregistré
+    patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": "bad_key_0123456789", "enabled": False})
+    assert patron.post("/api/payments/settings/test").status_code == 400                           # le test de connexion le dit aussi
+    assert patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "enabled": True}).status_code == 400
+    assert patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": SECRET, "enabled": True}).json()["enabled"] is True
+    assert patron.post("/api/payments/settings/test").json() == {"ok": True}
+
+
+def test_full_online_payment_from_order_to_kitchen(app, fake):
+    from app.db import connect
+    chef, mama = login(app, "mama", "chef"), login(app, "mama", "patron")
+    c, oid, ref = _pay_flow(app, fake, {"lines": [{"item_id": 1, "qty": 2}]})                      # 7 000 F
+    sess = c.get("/api/client/session").json()
+    assert sess["mobile_money"] and sess["online_payment"] and sess["simulation"] is False
+    assert fake.tx[ref]["amount"] == 7000 and fake.secrets_seen == [SECRET]                        # le bon montant, la clé du restaurant
+    assert fake.tx[ref]["return_url"].endswith("/c/tok-mama")                                      # le client revient sur sa page
+    mine = c.get("/api/my-orders").json()[0]
+    assert mine["payment_started"] and mine["pay_url"] == f"https://pay.example/{ref}" and mine["status"] == "en_attente_paiement"
+    assert c.post(f"/api/orders/{oid}/pay-mobile").json()["pay_url"] == f"https://pay.example/{ref}"    # un seul paiement ouvert
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 1
+    assert chef.get("/api/kitchen").json() == []                                                   # pas payé : rien en cuisine
+    fake.approve(ref)                                                                              # le client a payé chez le service
+    import time; time.sleep(4.2)                                                                   # le suivi revérifie (au plus toutes les 3 à 4 s)
+    assert c.get(f"/api/orders/{oid}").json()["status"] == "payee"
+    assert len(chef.get("/api/kitchen").json()) == 1
+    d = mama.get("/api/dashboard").json()
+    assert d["by_method"] == {"mobile_money": 7000} and d["revenue"] == 7000
+    row = connect(app.state.db_path).execute("SELECT status, paid_at FROM payments").fetchone()
+    assert row["status"] == "paid" and row["paid_at"] is not None
+    assert c.get("/api/my-orders").json()[0]["pay_url"] is None
+
+
+def test_the_webhook_is_only_a_trigger_it_never_proves_anything(app, fake):
+    chef = login(app, "mama", "chef")
+    c, oid, ref = _pay_flow(app, fake)
+    hook = lambda payload, slug="mama": web(app).post(f"/api/payments/webhook/{slug}", json=payload)
+    assert hook({"id": ref, "status": "approved", "amount": 1}).json() == {"status": "created"}     # il DIT « payé » : le service dit non
+    assert c.get(f"/api/orders/{oid}").json()["status"] == "en_attente_paiement" and chef.get("/api/kitchen").json() == []
+    assert hook({"id": "tx999"}).status_code == 404                                                # transaction inconnue
+    assert hook({"nothing": 1}).status_code == 404 and hook({"id": ref}, slug="bobo").status_code == 404   # pas chez un autre restaurant
+    assert hook({"id": ref}, slug="inexistant").status_code == 404
+    assert web(app).post("/api/payments/webhook/mama", content=b"pas du json").status_code == 400
+    assert web(app).post("/api/payments/webhook/mama", json=[1, 2]).status_code == 400
+    fake.approve(ref)
+    assert hook({"entity": {"id": ref}}).json() == {"status": "paid"} or hook({"id": ref}).json() == {"status": "paid"}   # vraiment payé : réglé
+    assert len(chef.get("/api/kitchen").json()) == 1
+    assert hook({"id": ref}).json() == {"status": "paid"}                                          # rejeu : idempotent
+    assert len(chef.get("/api/kitchen").json()) == 1
+    from app.db import connect
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM orders WHERE status != 'en_attente_paiement'").fetchone()[0] == 1
+
+
+def test_the_amount_and_currency_must_match_or_the_order_is_not_released(app, fake):
+    chef = login(app, "mama", "chef")
+    c, oid, ref = _pay_flow(app, fake)
+    fake.approve(ref, amount=1)                                                                    # payé, mais bien moins que prévu
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "paid_orphan"}
+    assert c.get(f"/api/orders/{oid}").json()["status"] == "en_attente_paiement" and chef.get("/api/kitchen").json() == []
+    c2, oid2, ref2 = _pay_flow(app, fake)
+    fake.approve(ref2, currency="USD")                                                             # mauvaise devise
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref2}).json() == {"status": "paid_orphan"}
+    assert chef.get("/api/kitchen").json() == []
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400                                  # une commande avec de l'argent non rapproché n'est jamais supprimée
+
+
+def test_money_arriving_for_an_order_already_paid_another_way_is_flagged_not_lost(app, fake):
+    from app.db import connect
+    awa, chef = login(app, "mama", "awa"), login(app, "mama", "chef")
+    c, oid, ref = _pay_flow(app, fake)
+    c.post(f"/api/orders/{oid}/payment", json={"payment": "cash"})                                 # le client repasse en espèces et paie à la caisse
+    assert cash(awa, oid).status_code == 200
+    fake.approve(ref)                                                                              # …mais son paiement en ligne aboutit aussi
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "paid_orphan"}
+    assert len(chef.get("/api/kitchen").json()) == 1                                               # la commande n'est pas dupliquée
+    assert connect(app.state.db_path).execute("SELECT status FROM payments").fetchone()[0] == "paid_orphan"   # à rembourser : trace gardée
+
+
+def test_service_outages_never_release_or_lose_an_order(app, fake, caplog):
+    patron, c, chef = login(app, "mama", "patron"), web(app), login(app, "mama", "chef")
+    _enable_online_payment(patron)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    fake.fail_create = True
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code == 502 and "espèces" in r.json()["detail"] and SECRET not in r.text
+    fake.fail_create = False
+    ref = c.post(f"/api/orders/{oid}/pay-mobile").json()["pay_url"].rsplit("/", 1)[1]
+    fake.approve(ref); fake.fail_fetch = True                                                      # le service ne répond plus à la vérification
+    import logging
+    with caplog.at_level(logging.WARNING, logger="winnerqr.security"):
+        assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "created"}
+    assert chef.get("/api/kitchen").json() == [] and SECRET not in caplog.text                     # en cas de doute : rien n'est libéré, et aucune clé dans les journaux
+    fake.fail_fetch = False
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "paid"}   # la notification suivante règle tout
+
+
+def test_a_failed_payment_frees_the_order_for_cash_or_cancellation(app, fake):
+    from app.db import connect
+    c, oid, ref = _pay_flow(app, fake)
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400                                  # paiement en cours : pas d'annulation
+    fake.tx[ref]["state"] = "failed"
+    assert web(app).post("/api/payments/webhook/mama", json={"id": ref}).json() == {"status": "failed"}
+    again = c.post(f"/api/orders/{oid}/pay-mobile").json()["pay_url"]                              # il peut réessayer
+    assert again != f"https://pay.example/{ref}"
+    fake.tx["tx2"]["state"] = "failed"
+    web(app).post("/api/payments/webhook/mama", json={"id": "tx2"})
+    assert c.post(f"/api/orders/{oid}/cancel").json()["cancelled"] is True
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+
+
+def test_only_the_owner_of_a_mobile_money_order_can_start_its_payment(app, fake):
+    patron, c, other, awa = login(app, "mama", "patron"), web(app), web(app), login(app, "mama", "awa")
+    _enable_online_payment(patron)
+    mm, cash_order = order(c, "tok-mama", pay="mobile_money"), order(c, "tok-mama", pay="cash")
+    other.get("/c/tok-mama")
+    assert other.post(f"/api/orders/{mm}/pay-mobile").status_code == 400                           # pas le téléphone du client
+    assert c.post(f"/api/orders/{cash_order}/pay-mobile").status_code == 400                       # pas une commande en espèces
+    assert web(app).post(f"/api/orders/{mm}/pay-mobile").status_code == 401
+    bobo_client = web(app)
+    bobo_client.get("/c/tok-bobo")
+    assert bobo_client.post(f"/api/orders/{mm}/pay-mobile").status_code == 400                     # ni depuis un autre restaurant
+    assert c.post(f"/api/orders/{mm}/pay-mobile").status_code == 200
+
+
+def test_online_payment_is_offered_only_where_it_is_really_configured(tmp_path, monkeypatch):
+    app, c = _prod_app(tmp_path, monkeypatch)
+    fake_p = FakeProvider(); app.state.providers["fake"] = fake_p
+    monkeypatch.setenv("MOBILE_MONEY_ENABLED", "1")
+    c.get("/c/tok")
+    assert c.get("/api/client/session").json()["mobile_money"] is False                           # interrupteur général fermé par défaut en production
+    assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "mobile_money"}).status_code == 400
+
+
+def test_online_payment_in_production_needs_the_master_switch_and_the_restaurant_setup(tmp_path, monkeypatch):
+    from app.db import connect
+    monkeypatch.setenv("MOBILE_MONEY_ENABLED", "1")
+    app, c = _prod_app(tmp_path, monkeypatch)
+    app.state.providers["fake"] = FakeProvider()
+    c.get("/c/tok")
+    assert c.get("/api/client/session").json()["mobile_money"] is False                           # interrupteur ouvert mais restaurant non configuré
+    patron = TestClient(app, base_url="https://commande.exemple.com")
+    assert patron.post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW}).status_code == 200
+    patron.put("/api/payments/settings", json={"provider": "fake", "mode": "live", "secret_key": SECRET, "enabled": True})
+    s = c.get("/api/client/session").json()
+    assert s["mobile_money"] is True and s["online_payment"] is True and s["simulation"] is False
+    assert c.post("/api/dev/pay/1").status_code == 404 and c.post("/api/payments/webhook", json={}).status_code in (404, 405)   # rien de « test » en production
+
+
+def test_the_webhook_cannot_be_used_to_hammer_the_service(app, fake):
+    c, oid, ref = _pay_flow(app, fake)
+    codes = [web(app).post("/api/payments/webhook/mama", json={"id": ref}).status_code for _ in range(62)]
+    assert codes[:60] == [200] * 60 and 429 in codes[60:]
+
+
+def test_the_secret_box_refuses_wrong_keys():
+    from app.secrets_box import SecretsBox, generate_key
+    a, b = SecretsBox(generate_key()), SecretsBox(generate_key())
+    token = a.encrypt("sk_live_secret")
+    assert a.decrypt(token) == "sk_live_secret" and b"sk_live" not in token
+    with pytest.raises(ValueError, match="illisible"):
+        b.decrypt(token)
+    with pytest.raises(ValueError, match="invalide"):
+        SecretsBox("pas-une-cle")
+
+
+def test_production_refuses_to_start_without_an_encryption_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENV", "prod"); monkeypatch.setenv("BASE_URL", "https://commande.exemple.com"); monkeypatch.delenv("SECRETS_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="SECRETS_KEY"):
+        create_app(str(tmp_path / "x.db"))
+    monkeypatch.setenv("SECRETS_KEY", "invalide")
+    with pytest.raises(RuntimeError, match="invalide"):
+        create_app(str(tmp_path / "y.db"))
+
+
+# --- L'adaptateur FedaPay : lu dans la documentation, vérifié contre une réponse simulée ------------------
+
+def _feda(handler, mode="sandbox"):
+    import httpx
+    from app.payments import FedaPay
+    return FedaPay(mode, client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_fedapay_adapter_follows_the_documented_flow():
+    import httpx
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, str(request.url), request.headers["authorization"], request.content))
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"token": "tok_1", "url": "https://process.fedapay.com/tok_1"})
+        if request.method == "POST":
+            return httpx.Response(200, json={"v1/transaction": {"id": 4242, "status": "pending"}})
+        return httpx.Response(200, json={"v1/transaction": {"id": 4242, "status": "approved", "amount": 7000, "currency": {"iso": "XOF"}}})
+
+    p = _feda(handler)
+    ch = p.create_charge("sk_sandbox_secret", amount=7000, description="Commande n°12", return_url="https://x.example/c/tok")
+    assert ch.reference == "4242" and ch.pay_url == "https://process.fedapay.com/tok_1"
+    assert seen[0][:3] == ("POST", "https://sandbox-api.fedapay.com/v1/transactions", "Bearer sk_sandbox_secret")
+    body = json.loads(seen[0][3])
+    assert body["amount"] == 7000 and body["currency"] == {"iso": "XOF"} and body["callback_url"] == "https://x.example/c/tok"
+    assert seen[1][:2] == ("POST", "https://sandbox-api.fedapay.com/v1/transactions/4242/token")
+    st = p.fetch_status("sk_sandbox_secret", "4242")
+    assert (st.reference, st.state, st.amount, st.currency) == ("4242", "paid", 7000, "XOF")
+    assert seen[2][:2] == ("GET", "https://sandbox-api.fedapay.com/v1/transactions/4242")
+    assert _feda(handler, "live").base == "https://api.fedapay.com/v1"
+
+
+def test_fedapay_adapter_reads_statuses_and_errors_safely():
+    import httpx
+    from app.payments import PaymentError
+    def with_status(status, **extra):
+        return _feda(lambda r: httpx.Response(200, json={"v1/transaction": {"id": 1, "status": status, "amount": 100, "currency": {"iso": "XOF"}, **extra}}))
+    assert [with_status(s).fetch_status("k", "1").state for s in ("approved", "transferred", "pending", "declined", "canceled", "bizarre")] == \
+           ["paid", "paid", "pending", "failed", "failed", "pending"]                              # statut inconnu : jamais « payé »
+    assert _feda(lambda r: httpx.Response(200, json={"id": 1, "status": "approved", "amount": "100.0", "currency_iso": "xof"})).fetch_status("k", "1").currency == "XOF"
+    assert with_status("approved", amount="pas un nombre").fetch_status("k", "1").amount == -1     # montant illisible : ne correspondra jamais
+    for status, expected in ((401, "Clé refusée"), (403, "Clé refusée"), (500, "refusé la demande"), (404, "refusé la demande")):
+        with pytest.raises(PaymentError, match=expected):
+            _feda(lambda r, s=status: httpx.Response(s, json={})).check_key("k")
+    with pytest.raises(PaymentError, match="illisible"):
+        _feda(lambda r: httpx.Response(200, content=b"<html>")).check_key("k")
+    def down(request):
+        raise httpx.ConnectError("réseau coupé")
+    with pytest.raises(PaymentError, match="ne répond pas"):
+        _feda(down).check_key("k")
+    with pytest.raises(PaymentError, match="non créée"):
+        _feda(lambda r: httpx.Response(200, json={"v1/transaction": {}})).create_charge("k", amount=1, description="d", return_url="https://x")
+    p = _feda(lambda r: httpx.Response(200, json={}))
+    assert p.reference_from_webhook({"entity": {"id": 9}}) == "9" and p.reference_from_webhook({"data": {"id": 8}}) == "8" and p.reference_from_webhook({"id": 7}) == "7"
+    assert p.reference_from_webhook({"name": "x"}) is None
+
+
+def test_payment_page_is_served(app):
+    assert web(app).get("/r/mama/paiement").status_code == 200

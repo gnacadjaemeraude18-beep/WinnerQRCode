@@ -138,7 +138,25 @@ function statusBlock(o) {
         const sim = el("button", "", "Simuler le paiement"); sim.type = "button"; sim.style.marginTop = "10px";
         sim.onclick = async () => { sim.disabled = true; try { await call(`/api/dev/pay/${o.id}`, {}); await refreshOrders(true); } catch (e) { errors[o.id] = e.message; } render(); };
         s.append(sim);
-      } else s.append(el("span", "", "Validez le paiement sur votre téléphone. Votre commande partira en cuisine dès qu'il sera confirmé."));
+      } else if (o.payment_started) {
+        // Le client a déjà ouvert la page de paiement : on vérifie pour lui, il n'a rien à faire de plus.
+        s.append(el("span", "", "Paiement en cours de vérification. Si vous avez payé, patientez quelques secondes : votre commande partira en cuisine toute seule."));
+        if (o.pay_url) {
+          const again = el("a", "", "Reprendre le paiement"); again.href = o.pay_url; again.style.cssText = "display:inline-block;margin-top:10px;font-weight:600;color:var(--accent)";
+          s.append(el("br"), again);
+        }
+      } else {
+        s.append(el("span", "", "Vous allez être envoyé sur la page de paiement sécurisée de votre opérateur. Votre commande partira en cuisine dès que le paiement sera confirmé."));
+        const go = el("button", "", `Payer ${fcfa(o.total)} avec Mobile Money`); go.type = "button"; go.style.marginTop = "10px";
+        go.onclick = async () => {
+          go.disabled = true; errors[o.id] = null;
+          try { const r = await call(`/api/orders/${o.id}/pay-mobile`, {}); if (r.pay_url) { window.location.href = r.pay_url; return; } }
+          catch (e) { errors[o.id] = e.message; }
+          render();
+        };
+        s.append(go);
+        if (errors[o.id]) s.append(el("div", "err", errors[o.id]));
+      }
     }
     return s;
   }

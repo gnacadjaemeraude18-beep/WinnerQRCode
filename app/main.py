@@ -27,6 +27,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .images import BadImage, clean_logo, clean_photo
+from .payments import CURRENCY, FedaPay, PaymentError
+from .secrets_box import SecretsBox, generate_key
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
 from .auth import check_password, hash_password, new_token, token_hash, verify_password
 from .db import DEMO_MENU, connect, init_db
@@ -41,7 +43,7 @@ VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
 security_log = logging.getLogger("winnerqr.security")
-PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique", "restaurant")
+PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique", "restaurant", "paiement")
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
 
@@ -53,6 +55,13 @@ class OrderLine(BaseModel):
 class OrderIn(BaseModel):
     lines: list[OrderLine] = Field(min_length=1, max_length=30)
     payment: Literal["cash", "mobile_money"]  # choisi par le client : décide qui voit la commande
+
+
+class PaySettingsIn(BaseModel):
+    provider: str
+    mode: Literal["sandbox", "live"]
+    secret_key: str | None = Field(default=None, min_length=16, max_length=200, pattern=r"^\S+$")  # jamais renvoyée ensuite
+    enabled: bool = False
 
 
 class CodeIn(BaseModel):
@@ -144,7 +153,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     trial_days = int(os.getenv("TRIAL_DAYS", "30"))   # essai offert à la création d'un restaurant
     stale_hours = int(os.getenv("STALE_HOURS", "6"))  # une commande jamais payée disparaît après ce délai
     # Mobile Money réel pas encore branché : proposé au client seulement en test, ou si on l'active explicitement.
-    mobile_money = os.getenv("MOBILE_MONEY_ENABLED", "1" if dev_mode else "0") == "1"
+    mobile_master = os.getenv("MOBILE_MONEY_ENABLED", "1" if dev_mode else "0") == "1"   # interrupteur général
     tz = int(os.getenv("TZ_OFFSET_HOURS", "1"))
     local_day = f"date(paid_at, '{tz:+d} hours')"
     local_day_o = f"date(o.paid_at, '{tz:+d} hours')"
@@ -156,8 +165,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         problems = []
         if urlparse(base_url).scheme != "https" or not urlparse(base_url).netloc:
             problems.append("BASE_URL doit être l'adresse publique en https (ex. https://commande.mon-domaine.com)")
+        if not os.getenv("SECRETS_KEY"):
+            problems.append("SECRETS_KEY est obligatoire : elle chiffre les clés de paiement (python -m tools.make_secrets_key)")
         if problems:
             raise RuntimeError("Réglages de production invalides : " + " ; ".join(problems))
+    try:
+        box = SecretsBox(os.getenv("SECRETS_KEY") or generate_key())   # en développement : clé temporaire, perdue à l'arrêt
+    except ValueError as e:
+        raise RuntimeError(str(e))
 
     conn = connect(db_path)
     init_db(conn)
@@ -165,6 +180,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                   redoc_url="/redoc" if dev_mode else None, openapi_url="/openapi.json" if dev_mode else None)
     app.state.db_path = db_path
     app.state.dev_mode = dev_mode
+    # Services de paiement disponibles : nom -> fabrique(mode). Les tests y ajoutent un faux service.
+    app.state.providers = {"fedapay": lambda mode: FedaPay(mode)}
 
     # --- Protections communes à toutes les réponses ---------------------------------------------
     CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -213,6 +230,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
     async def unexpected_error(request: Request, exc: Exception):
         security_log.exception("erreur interne sur %s %s", request.method, request.url.path)
         return JSONResponse({"detail": "Erreur interne. Réessayez, ou contactez le support."}, status_code=500)
+
+    def pay_settings(rid: int):
+        return conn.execute("SELECT * FROM payment_settings WHERE restaurant_id = ?", (rid,)).fetchone()
+
+    def online_ready(rid: int) -> bool:
+        s_ = pay_settings(rid)
+        return bool(s_ and s_["enabled"])
+
+    def mobile_ok(rid: int) -> bool:
+        """Le client peut-il choisir Mobile Money ? Oui si l'interrupteur général est ouvert ET que le restaurant a
+        un paiement en ligne activé, ou, en développement seulement, le paiement simulé."""
+        return mobile_master and (online_ready(rid) or dev_mode)
+
+    def provider_and_secret(settings):
+        factory = app.state.providers.get(settings["provider"])
+        if factory is None:
+            raise PaymentError("Service de paiement inconnu")
+        try:
+            return factory(settings["mode"]), box.decrypt(settings["secret_enc"])
+        except ValueError as e:
+            raise PaymentError(str(e))
 
     def identity(rid: int) -> dict:
         """Nom, logo, couleur et thème d'un restaurant. La couleur est celle choisie par le patron ;
@@ -662,23 +700,32 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         max_age=VISIT_HOURS * 3600 * 2)
         return resp
 
+    def drop_orders(ids: list[int]) -> None:
+        """Supprime des commandes non payées avec leurs lignes et leurs tentatives de paiement abandonnées."""
+        for oid in ids:
+            conn.execute("DELETE FROM payments WHERE order_id = ? AND status IN ('created', 'failed')", (oid,))
+            conn.execute("DELETE FROM order_items WHERE order_id = ?", (oid,))
+            conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+
     def purge_stale() -> None:
         """Supprime les commandes jamais payées et jamais encaissées au bout de STALE_HOURS.
-        Aucun argent en jeu : rien n'a été pris. Appelé quand on lit les listes concernées."""
-        old = f"-{stale_hours} hours"
-        cond = ("status = 'en_attente_paiement' AND cash_received_by IS NULL "
-                "AND created_at < datetime('now', ?)")
+        Aucun argent en jeu : rien n'a été pris (et jamais une commande dont un paiement en ligne a abouti)."""
         with tx():
-            conn.execute(f"DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE {cond})", (old,))
-            conn.execute(f"DELETE FROM orders WHERE {cond}", (old,))
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM orders WHERE status = 'en_attente_paiement' AND cash_received_by IS NULL "
+                "AND created_at < datetime('now', ?) AND id NOT IN "
+                "(SELECT order_id FROM payments WHERE status IN ('paid', 'paid_orphan'))", (f"-{stale_hours} hours",))]
+            drop_orders(ids)
 
     @app.get("/api/client/session")
     def client_session(card: str | None = Cookie(default=None)):
         """Infos affichées en haut de la page du client."""
         c = current_card(card)
         ident = identity(c["restaurant_id"])
-        return {"restaurant": ident["name"], "card": c["number"], "mobile_money": mobile_money,
-                "simulation": dev_mode,  # simulation : l'écran propose un faux paiement de test
+        rid = c["restaurant_id"]
+        return {"restaurant": ident["name"], "card": c["number"], "mobile_money": mobile_ok(rid),
+                "online_payment": online_ready(rid),
+                "simulation": dev_mode and not online_ready(rid),  # l'écran propose alors un faux paiement de test
                 "logo": ident["logo"], "theme": ident["theme"], "service_mode": ident["service_mode"]}
 
     @app.get("/api/client/menu")
@@ -699,6 +746,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def my_orders(sid: str | None = Cookie(default=None)):
         """Les commandes de CE téléphone pour la visite en cours, la plus récente d'abord."""
         purge_stale()
+        refresh_online_payments(device_id=sid or "")
         rows = conn.execute(
             "SELECT id, card_number, total, status, pay_choice AS payment, created_at, paid_at, "
             "(cash_received_by IS NOT NULL) AS cash_received FROM orders "
@@ -712,6 +760,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             o["can_cancel"] = pending and not o["cash_received"]  # avant que le caissier ait pris l'argent
             o["lines"] = [dict(x) for x in conn.execute(
                 "SELECT name, price, qty FROM order_items WHERE order_id = ?", (o["id"],)).fetchall()]
+            pay = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' "
+                               "AND created_at > datetime('now', '-30 minutes') ORDER BY id DESC", (o["id"],)).fetchone()
+            o["pay_url"] = pay["pay_url"] if pending and pay else None   # reprendre un paiement déjà démarré
+            o["payment_started"] = bool(pending and pay)
             out.append(o)
         return out
 
@@ -729,7 +781,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not sid:
             raise HTTPException(401, "Scannez le QR code de votre carte")
         c = current_card(card)
-        if body.payment == "mobile_money" and not mobile_money:
+        if body.payment == "mobile_money" and not mobile_ok(c["restaurant_id"]):
             raise HTTPException(400, "Le paiement Mobile Money n'est pas encore disponible : payez en espèces à la caisse")
         purge_stale()
         waiting = conn.execute("SELECT COUNT(*) FROM orders WHERE device_id = ? AND status = 'en_attente_paiement'",
@@ -761,6 +813,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
+        refresh_online_payments(device_id=sid or "", order_id=order_id)
         row = conn.execute(
             "SELECT id, total, status, pay_choice AS payment, "
             "(cash_received_by IS NOT NULL) AS cash_received FROM orders WHERE id = ? AND device_id = ?",
@@ -775,7 +828,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def change_payment_choice(order_id: int, body: PaymentChoiceIn, sid: str | None = Cookie(default=None)):
         """Le client change d'avis tant qu'il n'a pas payé (ex. le réseau Mobile Money ne répond pas).
         Impossible une fois que le caissier a pris les espèces."""
-        if body.payment == "mobile_money" and not mobile_money:
+        owner = conn.execute("SELECT restaurant_id FROM orders WHERE id = ? AND device_id = ?", (order_id, sid or "")).fetchone()
+        if body.payment == "mobile_money" and owner and not mobile_ok(owner["restaurant_id"]):
             raise HTTPException(400, "Le paiement Mobile Money n'est pas encore disponible")
         with tx():
             cur = conn.execute("UPDATE orders SET pay_choice = ? WHERE id = ? AND device_id = ? "
@@ -788,14 +842,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/orders/{order_id}/cancel")
     def cancel_order(order_id: int, sid: str | None = Cookie(default=None)):
         """Le client abandonne une commande non payée, tant que le caissier n'a pas pris l'argent."""
-        with tx():
-            ok = conn.execute("SELECT 1 FROM orders WHERE id = ? AND device_id = ? AND status = 'en_attente_paiement' "
-                              "AND cash_received_by IS NULL", (order_id, sid or "")).fetchone()
-            if ok:
-                conn.execute("DELETE FROM order_items WHERE order_id = ?", (order_id,))
-                conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+        ok = conn.execute("SELECT 1 FROM orders WHERE id = ? AND device_id = ? AND status = 'en_attente_paiement' "
+                          "AND cash_received_by IS NULL", (order_id, sid or "")).fetchone()
         if not ok:
             raise HTTPException(400, "Impossible d'annuler : commande introuvable, déjà encaissée ou déjà payée")
+        busy = conn.execute("SELECT 1 FROM payments WHERE order_id = ? AND (status = 'paid_orphan' OR (status = 'created' "
+                            "AND created_at > datetime('now', '-30 minutes')))", (order_id,)).fetchone()
+        if busy:   # un paiement en ligne est peut-être en train d'aboutir : on ne supprime pas la commande sous ses pieds
+            raise HTTPException(400, "Un paiement est en cours pour cette commande. Attendez sa confirmation.")
+        with tx():
+            drop_orders([order_id])
         return {"order_id": order_id, "cancelled": True}
 
     @app.post("/api/orders/{order_id}/confirm-cash")
@@ -832,18 +888,198 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.commit()
         return cur.rowcount == 1
 
-    @app.post("/api/payments/webhook")
-    async def payment_webhook(request: Request, x_signature: str = Header(default="")):
-        """Appelé par l'opérateur de paiement. Signature HMAC obligatoire.
-        (À terme : un secret par restaurant, lié à son compte marchand.)"""
-        raw = await request.body()
-        expected = hmac.new(pay_secret.encode(), raw, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(x_signature, expected):
-            raise HTTPException(401, "Signature invalide")
-        data = json.loads(raw)
-        if data.get("status") == "success" and mark_paid(int(data["order_id"]), "mobile_money"):
-            return {"ok": True}
-        return {"ok": False}
+    # --- Paiement en ligne -----------------------------------------------------------------------
+    def reconcile(pay, force: bool = False) -> str:
+        """Interroge le service de paiement (avec la clé du restaurant) et règle la commande si, et seulement si,
+        la transaction est payée, pour le bon montant, dans la bonne devise. Renvoie l'état du paiement."""
+        if pay["status"] != "created":
+            return pay["status"]
+        settings = pay_settings(pay["restaurant_id"])
+        if not settings:
+            return "created"
+        try:
+            provider, secret = provider_and_secret(settings)
+            st = provider.fetch_status(secret, pay["reference"])
+        except PaymentError as e:
+            security_log.warning("vérification du paiement %s impossible : %s", pay["id"], e)
+            with tx():
+                conn.execute("UPDATE payments SET checked_at = datetime('now') WHERE id = ?", (pay["id"],))
+            return "created"
+        with tx():
+            conn.execute("UPDATE payments SET checked_at = datetime('now') WHERE id = ?", (pay["id"],))
+        if st.reference != pay["reference"]:   # le service répond pour une autre transaction : on ne s'y fie pas
+            security_log.error("paiement %s : référence incohérente (%r)", pay["id"], st.reference)
+            return "created"
+        if st.state == "failed":
+            with tx():
+                conn.execute("UPDATE payments SET status = 'failed' WHERE id = ? AND status = 'created'", (pay["id"],))
+            return "failed"
+        if st.state != "paid":
+            return "created"
+        if st.amount != pay["amount"] or st.currency != pay["currency"]:
+            # De l'argent est arrivé, mais pas ce qui était attendu : on ne règle PAS la commande, on le signale.
+            security_log.error("paiement %s : montant ou devise inattendus (%s %s, attendu %s %s)",
+                               pay["id"], st.amount, st.currency, pay["amount"], pay["currency"])
+            with tx():
+                conn.execute("UPDATE payments SET status = 'paid_orphan' WHERE id = ?", (pay["id"],))
+            return "paid_orphan"
+        settled = mark_paid(pay["order_id"], "mobile_money", None, pay["restaurant_id"])
+        with tx():
+            conn.execute("UPDATE payments SET status = ?, paid_at = datetime('now') WHERE id = ?",
+                         ("paid" if settled else "paid_orphan", pay["id"]))
+        if not settled:   # la commande était déjà réglée autrement (espèces…) : argent à rembourser, jamais ignoré
+            security_log.error("paiement %s reçu pour la commande %s déjà réglée : à rembourser", pay["id"], pay["order_id"])
+        return "paid" if settled else "paid_orphan"
+
+    def refresh_online_payments(device_id: str, order_id: int | None = None) -> None:
+        """Filet de sécurité si un webhook s'est perdu : le suivi de la commande revérifie (au plus toutes les 3 à 4 s)."""
+        rows = conn.execute(
+            "SELECT p.* FROM payments p JOIN orders o ON o.id = p.order_id "
+            "WHERE o.device_id = ? AND o.status = 'en_attente_paiement' AND p.status = 'created' "
+            "AND p.created_at > datetime('now', '-2 hours') AND (p.checked_at IS NULL OR p.checked_at <= datetime('now', '-3 seconds')) "
+            "AND (? IS NULL OR p.order_id = ?)", (device_id, order_id, order_id)).fetchall()
+        for pay in rows:
+            reconcile(pay)
+
+    wh_hits: dict[str, list[float]] = {}   # restaurant -> heures des notifications reçues
+
+    @app.post("/api/payments/webhook/{slug}")
+    async def payment_webhook(slug: str, request: Request):
+        """Notification du service de paiement. Elle ne prouve RIEN : elle sert seulement à déclencher la vérification
+        auprès du service lui-même. Réponses volontairement uniformes pour ne rien révéler."""
+        now = time.time()
+        hits = [t for t in wh_hits.get(slug, []) if t > now - 60]
+        if len(hits) >= 60:
+            raise HTTPException(429, "Trop de notifications")
+        wh_hits[slug] = hits + [now]
+        try:
+            payload = json.loads(await request.body())
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Notification illisible")
+        r = conn.execute("SELECT id FROM restaurants WHERE slug = ?", (slug,)).fetchone()
+        settings = pay_settings(r["id"]) if r else None
+        if not settings or settings["provider"] not in app.state.providers:
+            raise HTTPException(404, "Inconnu")
+        ref = app.state.providers[settings["provider"]](settings["mode"]).reference_from_webhook(payload)
+        pay = conn.execute("SELECT * FROM payments WHERE restaurant_id = ? AND provider = ? AND reference = ?",
+                           (r["id"], settings["provider"], ref or "")).fetchone() if ref else None
+        if not pay:
+            security_log.warning("notification de paiement pour une transaction inconnue (restaurant %s)", slug)
+            raise HTTPException(404, "Inconnu")
+        return {"status": reconcile(pay, force=True)}
+
+    @app.post("/api/orders/{order_id}/pay-mobile")
+    def pay_mobile(order_id: int, request: Request, sid: str | None = Cookie(default=None),
+                   card: str | None = Cookie(default=None)):
+        """Démarre le paiement Mobile Money : renvoie la page de paiement du service où envoyer le client."""
+        c = current_card(card)
+        rid = c["restaurant_id"]
+        o = conn.execute("SELECT total, status, pay_choice FROM orders WHERE id = ? AND device_id = ? AND restaurant_id = ?",
+                         (order_id, sid or "", rid)).fetchone()
+        if not o or o["status"] != "en_attente_paiement" or o["pay_choice"] != "mobile_money":
+            raise HTTPException(400, "Cette commande ne peut pas être payée par Mobile Money")
+        settings = pay_settings(rid)
+        if not settings or not settings["enabled"]:
+            if dev_mode and mobile_master:
+                return {"simulation": True}
+            raise HTTPException(400, "Le paiement Mobile Money n'est pas disponible. Payez en espèces à la caisse.")
+        again = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' "
+                             "AND created_at > datetime('now', '-30 minutes') ORDER BY id DESC", (order_id,)).fetchone()
+        if again and again["pay_url"]:   # un paiement est déjà ouvert : on n'en crée pas un second
+            return {"pay_url": again["pay_url"]}
+        if conn.execute("SELECT COUNT(*) FROM payments WHERE order_id = ? AND created_at > datetime('now', '-1 hour')",
+                        (order_id,)).fetchone()[0] >= 5:
+            raise HTTPException(429, "Trop de tentatives de paiement. Réessayez plus tard ou payez en espèces.")
+        public = (base_url or str(request.base_url)).rstrip("/")
+        try:
+            provider, secret = provider_and_secret(settings)
+            charge = provider.create_charge(secret, amount=o["total"], description=f"Commande n°{order_id}",
+                                            return_url=f"{public}/c/{card}")
+        except PaymentError as e:
+            security_log.warning("création du paiement impossible (restaurant %s) : %s", rid, e)
+            raise HTTPException(502, "Le service de paiement ne répond pas. Réessayez, ou payez en espèces à la caisse.")
+        with tx():
+            conn.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, pay_url, amount, currency) "
+                         "VALUES (?,?,?,?,?,?,?)", (rid, order_id, settings["provider"], charge.reference, charge.pay_url,
+                                                    o["total"], CURRENCY))
+        return {"pay_url": charge.pay_url}
+
+    # --- Réglages de paiement du restaurant (patron) : clés chiffrées, jamais renvoyées -------------
+    def settings_view(rid: int, request: Request) -> dict:
+        s_ = pay_settings(rid)
+        slug = conn.execute("SELECT slug FROM restaurants WHERE id = ?", (rid,)).fetchone()[0]
+        public = (base_url or str(request.base_url)).rstrip("/")
+        return {"configured": bool(s_), "provider": s_["provider"] if s_ else None, "mode": s_["mode"] if s_ else None,
+                "key_hint": s_["key_hint"] if s_ else None, "enabled": bool(s_ and s_["enabled"]),
+                "webhook_url": f"{public}/api/payments/webhook/{slug}", "providers": sorted(app.state.providers),
+                "master_enabled": mobile_master}
+
+    @app.get("/api/payments/settings")
+    def get_pay_settings(request: Request, actor: sqlite3.Row = Depends(require())):
+        return settings_view(actor["restaurant_id"], request)
+
+    @app.put("/api/payments/settings")
+    def put_pay_settings(body: PaySettingsIn, request: Request, actor: sqlite3.Row = Depends(require())):
+        rid = actor["restaurant_id"]
+        if body.provider not in app.state.providers:
+            raise HTTPException(400, "Service de paiement inconnu")
+        current = pay_settings(rid)
+        changed = not current or current["provider"] != body.provider or current["mode"] != body.mode
+        if body.secret_key is None and (not current or changed):
+            raise HTTPException(400, "Indiquez la clé secrète de votre compte de paiement")
+        secret_enc = box.encrypt(body.secret_key) if body.secret_key else current["secret_enc"]
+        hint = body.secret_key[-4:] if body.secret_key else current["key_hint"]
+        if body.enabled:   # on n'active jamais une clé qui ne marche pas
+            try:
+                secret = body.secret_key or box.decrypt(current["secret_enc"])
+                app.state.providers[body.provider](body.mode).check_key(secret)
+            except (PaymentError, ValueError) as e:
+                raise HTTPException(400, f"Activation refusée : {e}")
+        with tx():
+            conn.execute(
+                "INSERT INTO payment_settings(restaurant_id, provider, mode, secret_enc, key_hint, enabled) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(restaurant_id) DO UPDATE SET provider=excluded.provider, mode=excluded.mode, "
+                "secret_enc=excluded.secret_enc, key_hint=excluded.key_hint, enabled=excluded.enabled, updated_at=datetime('now')",
+                (rid, body.provider, body.mode, secret_enc, hint, int(body.enabled)))
+        return settings_view(rid, request)
+
+    @app.post("/api/payments/settings/test")
+    def test_pay_settings(actor: sqlite3.Row = Depends(require())):
+        """Vérifie que la clé enregistrée est acceptée par le service de paiement."""
+        s_ = pay_settings(actor["restaurant_id"])
+        if not s_:
+            raise HTTPException(400, "Aucune clé enregistrée")
+        try:
+            provider, secret = provider_and_secret(s_)
+            provider.check_key(secret)
+        except PaymentError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
+
+    @app.delete("/api/payments/settings")
+    def delete_pay_settings(request: Request, actor: sqlite3.Row = Depends(require())):
+        rid = actor["restaurant_id"]
+        if conn.execute("SELECT 1 FROM payments WHERE restaurant_id = ? AND status = 'created' "
+                        "AND created_at > datetime('now', '-30 minutes')", (rid,)).fetchone():
+            raise HTTPException(400, "Des paiements sont en cours : attendez qu'ils se terminent.")
+        with tx():
+            conn.execute("DELETE FROM payment_settings WHERE restaurant_id = ?", (rid,))
+        return settings_view(rid, request)
+
+    if dev_mode:
+        @app.post("/api/payments/webhook")
+        async def dev_payment_webhook(request: Request, x_signature: str = Header(default="")):
+            """DÉVELOPPEMENT SEULEMENT : notification simulée, signée avec PAYMENT_SECRET. Absente en production."""
+            raw = await request.body()
+            expected = hmac.new(pay_secret.encode(), raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(x_signature, expected):
+                raise HTTPException(401, "Signature invalide")
+            data = json.loads(raw)
+            if data.get("status") == "success" and mark_paid(int(data["order_id"]), "mobile_money"):
+                return {"ok": True}
+            return {"ok": False}
 
     if dev_mode:
         @app.post("/api/dev/pay/{order_id}")
