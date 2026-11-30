@@ -73,7 +73,7 @@ class FedaPay:
         try:
             return r.json()
         except ValueError:
-            raise PaymentError("Réponse illisible du service de paiement")
+            raise PaymentError("Réponse illisible du service de paiement") from None
 
     @staticmethod
     def _tx(data: dict) -> dict:

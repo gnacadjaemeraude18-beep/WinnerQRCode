@@ -44,7 +44,7 @@ def contrast(a, b) -> float:
 
 
 def _soft(accent, surface, share):
-    return tuple(x * share + y * (1 - share) for x, y in zip(accent, surface))
+    return tuple(x * share + y * (1 - share) for x, y in zip(accent, surface, strict=True))
 
 
 def _adjust(rgb, surface, share, direction: int, foregrounds):

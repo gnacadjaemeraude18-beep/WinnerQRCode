@@ -2111,3 +2111,11 @@ def test_in_production_an_unreadable_key_removes_mobile_money_for_clients(tmp_pa
     db.execute("UPDATE payment_settings SET secret_enc = ?", (SecretsBox(generate_key()).encrypt(SECRET),)); db.commit()
     assert c.get("/api/client/session").json()["mobile_money"] is False                                               # le client ne le voit plus
     assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "mobile_money"}).status_code == 400
+
+
+def test_huge_ids_in_urls_answer_404_never_500(app):
+    c = TestClient(app, raise_server_exceptions=False)
+    for method, path in [("GET", "/api/orders/99999999999999999999999"),
+                         ("POST", "/api/orders/99999999999999999999/cancel")]:
+        r = c.request(method, path, headers={"Origin": "http://testserver"})
+        assert r.status_code in (401, 403, 404), (path, r.status_code)

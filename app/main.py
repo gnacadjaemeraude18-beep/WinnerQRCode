@@ -231,6 +231,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
             h["Cache-Control"] = "no-store"   # jamais de données privées dans un cache
         return response
 
+    @app.exception_handler(OverflowError)
+    async def id_out_of_range(request: Request, exc: OverflowError):
+        # un identifiant plus grand que ce que la base sait stocker ne peut correspondre à rien
+        return JSONResponse({"detail": "Introuvable"}, status_code=404)
+
     @app.exception_handler(Exception)
     async def unexpected_error(request: Request, exc: Exception):
         security_log.exception("erreur interne sur %s %s", request.method, request.url.path)

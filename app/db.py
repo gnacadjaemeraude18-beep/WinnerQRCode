@@ -178,7 +178,6 @@ def safety_copy(conn, label: str) -> str | None:
     """Copie de sécurité autonome (un seul fichier) à côté de la base, avant une opération irréversible.
     Renvoie le nom du fichier, ou None pour une base vide ou en mémoire."""
     import os
-    import time as _time
     path = conn.execute("PRAGMA database_list").fetchone()[2]
     if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
