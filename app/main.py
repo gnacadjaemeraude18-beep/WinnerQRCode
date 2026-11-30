@@ -751,6 +751,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def new_code() -> str:
         return "".join(secrets.choice(CODE_ALPHABET) for _ in range(4))
 
+    @app.get("/api/cards/{number}/link")
+    def card_link(number: int, request: Request, actor: sqlite3.Row = Depends(require())):
+        """Le lien que contient le QR code de la carte : à envoyer à quelqu'un qui ne peut pas scanner l'écran."""
+        card = conn.execute("SELECT token FROM cards WHERE restaurant_id = ? AND number = ?",
+                            (actor["restaurant_id"], number)).fetchone()
+        if not card:
+            raise HTTPException(404, "Carte inconnue")
+        base = (base_url or str(request.base_url)).rstrip("/")
+        return {"url": f"{base}/c/{card['token']}"}
+
     # --- Client (sans compte) ----------------------------------------------
     def current_card(token: str | None) -> sqlite3.Row:
         row = conn.execute(

@@ -2057,3 +2057,15 @@ def test_deleting_a_restaurant_is_guarded_backed_up_and_complete(app, fake):
     assert bp.get("/api/dashboard").json()["orders"] == 1 and len(bp.get("/api/users").json()) == 4 and bp.get("/api/cards").json() == [7]
     assert {r["slug"] for r in root.get("/api/admin/overview").json()["restaurants_list"]} == {"bobo"}
     assert root.post(f"/api/admin/restaurants/{mama}/delete", json={"confirm": "mama"}).status_code == 404   # une seule fois
+
+
+def test_a_card_link_can_be_shared_and_opens_the_client_page(app):
+    patron, awa = login(app, "mama", "patron"), login(app, "mama", "awa")
+    url = patron.get("/api/cards/7/link").json()["url"]
+    assert url == "http://testserver/c/tok-mama"                                                   # c'est le lien contenu dans le QR code
+    friend = web(app)                                                                              # quelqu'un d'ailleurs, sans compte : il ouvre le lien
+    assert friend.get(url.replace("http://testserver", "")).status_code == 200
+    assert order(friend, "tok-mama")
+    assert patron.get("/api/cards/99/link").status_code == 404
+    assert login(app, "bobo", "patron").get("/api/cards/7/link").json()["url"].endswith("/c/tok-bobo")   # chacun ses cartes
+    assert awa.get("/api/cards/7/link").status_code == 403 and web(app).get("/api/cards/7/link").status_code == 401
