@@ -543,3 +543,21 @@ def test_payment_choice_is_required_and_validated(app):
     c.get("/c/tok-mama")
     assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}]}).status_code == 422        # obligatoire
     assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "bitcoin"}).status_code == 422
+
+
+def test_nothing_is_credited_to_the_cashier_until_the_client_has_typed_the_code(app):
+    """L'encaissement n'est mis au compte du caissier que lorsque la commande est partie en cuisine,
+    c'est-à-dire quand le client a validé le code que le caissier lui a remis."""
+    awa, chef, patron, c = login(app, "mama", "awa"), login(app, "mama", "chef"), login(app, "mama", "patron"), web(app)
+    oid = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})              # 7 000 F
+    code = awa.post(f"/api/cashier/{oid}/receive").json()["code"]                  # le caissier a pris l'argent et donné le code
+    d = patron.get("/api/dashboard").json()
+    assert d["cash_by_cashier"] == [] and d["revenue"] == 0 and d["orders"] == 0   # pas encore au compte du caissier
+    assert d["pending"] == 1 and chef.get("/api/kitchen").json() == []             # ni en cuisine
+    day = __import__("datetime").date.today().isoformat()
+    assert patron.get("/api/history/orders", params={"day": day}).json() == []     # ni dans l'historique
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code}).status_code == 200   # le client valide son code
+    assert len(chef.get("/api/kitchen").json()) == 1                               # la commande part en cuisine
+    d = patron.get("/api/dashboard").json()
+    assert d["cash_by_cashier"] == [{"name": "awa", "orders": 1, "total": 7000}]  # et seulement maintenant, c'est crédité
+    assert patron.get("/api/history/orders", params={"day": day}).json()[0]["cashier"] == "awa"
