@@ -37,10 +37,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not hmac.compare_digest(x_staff_key, staff_key):
             raise HTTPException(401, "Clé du personnel invalide")
 
-    def session_card(sid: str | None) -> sqlite3.Row:
-        row = conn.execute(
-            "SELECT * FROM cards WHERE device_id = ? AND status = 'en_session'", (sid or "",)
-        ).fetchone()
+    def current_card(token: str | None) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM cards WHERE token = ?", (token or "",)).fetchone()
         if not row:
             raise HTTPException(401, "Scannez le QR code de votre carte")
         return row
@@ -48,20 +46,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Client -------------------------------------------------------------
     @app.get("/c/{token}")
     def scan(token: str, response: Response, sid: str | None = Cookie(default=None)):
-        """Scan du QR : ouvre la session et la verrouille sur ce téléphone."""
+        """Scan du QR : retient la carte et identifie ce téléphone. Aucun verrou."""
         card = conn.execute("SELECT * FROM cards WHERE token = ?", (token,)).fetchone()
         if not card:
             raise HTTPException(404, "QR code inconnu")
-        if card["status"] == "en_session" and card["device_id"] != sid:
-            raise HTTPException(409, "Cette carte est déjà utilisée")
-        if card["status"] == "libre":
-            sid = secrets.token_urlsafe(24)
-            conn.execute(
-                "UPDATE cards SET status='en_session', device_id=?, opened_at=datetime('now') "
-                "WHERE number=?", (sid, card["number"]))
-            conn.commit()
-        response.set_cookie("sid", sid, httponly=True, samesite="lax")
-        return {"card": card["number"], "message": "Session ouverte"}
+        response.set_cookie("sid", sid or secrets.token_urlsafe(24), httponly=True, samesite="lax")
+        response.set_cookie("card", token, httponly=True, samesite="lax")
+        return {"card": card["number"]}
 
     @app.get("/api/menu")
     def menu():
@@ -69,9 +60,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return [dict(r) for r in rows]
 
     @app.post("/api/orders")
-    def create_order(body: OrderIn, sid: str | None = Cookie(default=None)):
+    def create_order(body: OrderIn, sid: str | None = Cookie(default=None),
+                     card: str | None = Cookie(default=None)):
         """Crée la commande en attente de paiement. La cuisine ne la voit PAS."""
-        card = session_card(sid)
+        if not sid:
+            raise HTTPException(401, "Scannez le QR code de votre carte")
+        row = current_card(card)
         items, total = [], 0
         for line in body.lines:
             it = conn.execute(
@@ -80,21 +74,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
+        code = f"{secrets.randbelow(900) + 100}"  # 3 chiffres, montré sur le téléphone du client
         cur = conn.execute(
-            "INSERT INTO orders(card_number, total) VALUES (?, ?)", (card["number"], total))
+            "INSERT INTO orders(card_number, device_id, code, total) VALUES (?, ?, ?, ?)",
+            (row["number"], sid, code, total))
         oid = cur.lastrowid
         conn.executemany(
             "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
             [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
         conn.commit()
-        return {"order_id": oid, "total": total, "status": "en_attente_paiement"}
+        return {"order_id": oid, "code": code, "total": total, "status": "en_attente_paiement"}
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
-        card = session_card(sid)
         row = conn.execute(
-            "SELECT id, total, status FROM orders WHERE id=? AND card_number=?",
-            (order_id, card["number"])).fetchone()
+            "SELECT id, code, total, status FROM orders WHERE id=? AND device_id=?",
+            (order_id, sid or "")).fetchone()
         if not row:
             raise HTTPException(404, "Commande introuvable")
         return dict(row)
@@ -130,7 +125,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def kitchen():
         """Uniquement les commandes PAYÉES et pas encore servies."""
         orders = conn.execute(
-            "SELECT id, card_number, status, paid_at FROM orders "
+            "SELECT id, card_number, code, status, paid_at FROM orders "
             "WHERE status IN ('payee','en_preparation','prete') ORDER BY paid_at").fetchall()
         out = []
         for o in orders:
@@ -148,22 +143,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.execute("UPDATE orders SET status=? WHERE id=?", (new, order_id))
         conn.commit()
         return {"order_id": order_id, "status": new}
-
-    @app.post("/api/cards/{number}/release", dependencies=[Depends(staff)])
-    def release_card(number: int):
-        """Le client part, la carte est rendue : le numéro redevient libre."""
-        cur = conn.execute(
-            "UPDATE cards SET status='libre', device_id=NULL, opened_at=NULL WHERE number=?",
-            (number,))
-        conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(404, "Carte inconnue")
-        return {"card": number, "status": "libre"}
-
-    @app.get("/api/cards", dependencies=[Depends(staff)])
-    def cards():
-        rows = conn.execute("SELECT number, status, opened_at FROM cards ORDER BY number")
-        return [dict(r) for r in rows]
 
     return app
 

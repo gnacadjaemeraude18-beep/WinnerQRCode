@@ -3,12 +3,14 @@
 Commande par QR code pour restaurant. **Aucune commande n'arrive en cuisine tant qu'elle n'est pas payée.**
 
 ## Principe
-1. Des cartes QR numérotées sont posées à l'entrée. Chaque client en prend une.
-2. Il la scanne : la session est verrouillée sur son téléphone (une photo du QR ne sert à rien).
-3. Il choisit ses plats : la commande passe en `en_attente_paiement`.
-4. Le paiement est confirmé (webhook signé HMAC) : la commande passe en `payee` et apparaît en cuisine.
-5. Cuisine : `payee` → `en_preparation` → `prete` → `servie`.
-6. Le client part : le personnel rend la carte, le numéro redevient `libre`.
+1. Des cartes QR numérotées sont dans une boîte à l'entrée. Carte dans la boîte = libre, carte sur une table = occupée. Le logiciel ne suit pas l'état des cartes : la boîte fait foi.
+2. Le client prend une carte, s'assoit, la scanne et choisit ses plats : la commande passe en `en_attente_paiement`. Un code à 3 chiffres s'affiche sur son téléphone.
+3. Le paiement est confirmé (webhook signé HMAC) : la commande passe en `payee` et apparaît en cuisine.
+4. Cuisine : `payee` -> `en_preparation` -> `prete` -> `servie`.
+5. À la livraison à la table, le serveur demande le code : il vérifie que c'est bien le client qui a commandé.
+6. Le client part : la carte retourne dans la boîte. Rien à faire dans le logiciel.
+
+Chaque téléphone ne voit que ses propres commandes.
 
 ## Lancer
     pip install -r requirements.txt
@@ -21,5 +23,4 @@ Variables : `STAFF_KEY`, `PAYMENT_SECRET`, `DB_PATH`, `ENV` (`dev` active `/api/
 ## Reste à faire (sur PC)
 - [ ] Vraie intégration Mobile Money (Wave / Orange Money / MTN) à la place de `/api/dev/pay`
 - [ ] Interface web : menu client, écran cuisine, tableau de bord patron
-- [ ] Expiration automatique des sessions inactives
 - [ ] HTTPS + déploiement

@@ -2,12 +2,11 @@
 import sqlite3
 
 SCHEMA = """
+-- Une carte = un numéro + un jeton secret. Pas d'état : la boîte à l'entrée fait foi
+-- (carte dans la boîte = libre, carte sur une table = occupée).
 CREATE TABLE IF NOT EXISTS cards (
-    number     INTEGER PRIMARY KEY,
-    token      TEXT NOT NULL UNIQUE,
-    status     TEXT NOT NULL DEFAULT 'libre',  -- libre | en_session
-    device_id  TEXT,
-    opened_at  TEXT
+    number INTEGER PRIMARY KEY,
+    token  TEXT NOT NULL UNIQUE
 );
 CREATE TABLE IF NOT EXISTS menu_items (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -18,6 +17,8 @@ CREATE TABLE IF NOT EXISTS menu_items (
 CREATE TABLE IF NOT EXISTS orders (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     card_number INTEGER NOT NULL REFERENCES cards(number),
+    device_id   TEXT NOT NULL,        -- téléphone qui a commandé
+    code        TEXT NOT NULL,        -- code affiché sur ce téléphone, demandé à la livraison
     total       INTEGER NOT NULL,
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
     status      TEXT NOT NULL DEFAULT 'en_attente_paiement',
