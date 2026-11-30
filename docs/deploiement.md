@@ -99,6 +99,18 @@ l'application ne démarre pas. Elle refuse aussi de tourner sur une base plus r�
 
 ## 9. Valider le paiement FedaPay en sandbox, AVANT d'ouvrir à de vrais clients
 
+**État de la validation (compte Sandbox, 30 novembre 2026)**
+
+| Scénario | État |
+|---|---|
+| Création d'une transaction et redirection du client vers la page de paiement FedaPay | **Validé** (essai réel, sandbox) |
+| Paiement réussi (numéro de test MTN) : la commande passe en « Payée » toute seule, au bon montant | **Validé** (essai réel, sandbox) |
+| Paiement refusé : la commande reste en attente, le client peut réessayer ou passer en espèces | À valider |
+| Paiement abandonné, ou navigateur fermé juste après avoir payé | À valider |
+| Notification (webhook) reçue depuis internet | À valider (impossible sur un PC local) |
+| Mode réel, avec un compte FedaPay réel vérifié | À valider |
+
+
 L'adaptateur FedaPay est écrit d'après leur documentation publique et vérifié contre des réponses **simulées**.
 Il n'a jamais parlé au vrai service. Faites ceci avec un compte **de test** (sandbox) :
 
