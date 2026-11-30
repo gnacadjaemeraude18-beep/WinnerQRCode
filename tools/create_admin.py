@@ -6,7 +6,7 @@ import getpass
 import os
 import sys
 
-from app.auth import hash_password
+from app.auth import check_password, hash_password
 from app.db import connect, init_db
 
 
@@ -15,8 +15,9 @@ def main() -> None:
         sys.exit(__doc__)
     name = sys.argv[1]
     password = sys.argv[2] if len(sys.argv) > 2 else getpass.getpass("Mot de passe : ")
-    if len(password) < 8:
-        sys.exit("Mot de passe trop court (8 caractères minimum pour l'administrateur)")
+    reason = check_password(name, password)
+    if reason:
+        sys.exit(reason)
     conn = connect(os.getenv("DB_PATH", "winnerqr.db"))
     init_db(conn)
     salt, digest = hash_password(password)

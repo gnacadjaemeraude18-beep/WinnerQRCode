@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -17,16 +18,17 @@ from typing import Literal
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import qrcode
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Header, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .images import BadImage, clean_logo, clean_photo
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
-from .auth import hash_password, new_token, token_hash, verify_password
+from .auth import check_password, hash_password, new_token, token_hash, verify_password
 from .db import DEMO_MENU, connect, init_db
 
 STATIC = Path(__file__).parent / "static"
@@ -38,6 +40,7 @@ MAX_ORDERS_PER_10_MIN = 10    # frein contre les envois en rafale
 VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
+security_log = logging.getLogger("winnerqr.security")
 PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique", "restaurant")
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
@@ -67,13 +70,13 @@ class LoginIn(BaseModel):
 
 
 class PasswordIn(BaseModel):
-    password: str = Field(min_length=6, max_length=100)
+    password: str = Field(min_length=8, max_length=100)
 
 
 class UserIn(BaseModel):
     name: str = Field(min_length=2, max_length=40)
     role: str
-    password: str = Field(min_length=6, max_length=100)
+    password: str = Field(min_length=8, max_length=100)
 
 
 class ItemIn(BaseModel):
@@ -128,7 +131,7 @@ class RestaurantIn(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     slug: str = Field(pattern=SLUG_RE)
     patron_name: str = Field(min_length=2, max_length=40)
-    patron_password: str = Field(min_length=6, max_length=100)
+    patron_password: str = Field(min_length=8, max_length=100)
     cards: int = Field(default=20, ge=0, le=200)
     demo_menu: bool = False
 
@@ -147,10 +150,69 @@ def create_app(db_path: str | None = None) -> FastAPI:
     local_day_o = f"date(o.paid_at, '{tz:+d} hours')"
     today = f"date('now', '{tz:+d} hours')"
 
+    base_url = os.getenv("BASE_URL", "")
+    if not dev_mode:
+        # En production on refuse de démarrer avec des réglages dangereux, plutôt que de tourner « presque » sécurisé.
+        problems = []
+        if urlparse(base_url).scheme != "https" or not urlparse(base_url).netloc:
+            problems.append("BASE_URL doit être l'adresse publique en https (ex. https://commande.mon-domaine.com)")
+        if problems:
+            raise RuntimeError("Réglages de production invalides : " + " ; ".join(problems))
+
     conn = connect(db_path)
     init_db(conn)
-    app = FastAPI(title="WinnerQRCode")
+    app = FastAPI(title="WinnerQRCode", docs_url="/docs" if dev_mode else None,
+                  redoc_url="/redoc" if dev_mode else None, openapi_url="/openapi.json" if dev_mode else None)
     app.state.db_path = db_path
+    app.state.dev_mode = dev_mode
+
+    # --- Protections communes à toutes les réponses ---------------------------------------------
+    CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+           "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+           "frame-ancestors 'none'")
+    UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+    BODY_LIMIT, UPLOAD_LIMIT = 100_000, 6_000_000   # JSON : 100 Ko ; images : 6 Mo
+
+    def refuse(status: int, detail: str) -> JSONResponse:
+        return JSONResponse({"detail": detail}, status_code=status)
+
+    @app.middleware("http")
+    async def protections(request: Request, call_next):
+        path = request.url.path
+        if request.method in UNSAFE:
+            # 1. Une requête qui MODIFIE quelque chose ne doit venir que de nos propres pages (contre le CSRF).
+            origin, site = request.headers.get("origin"), request.headers.get("sec-fetch-site")
+            if not path.startswith("/api/payments/webhook"):
+                host = request.headers.get("host", "")
+                allowed = {host, urlparse(base_url).netloc} - {""}
+                if (origin is not None and urlparse(origin).netloc not in allowed) or site == "cross-site":
+                    security_log.warning("requête d'une autre origine refusée : %s %s origine=%s", request.method, path, origin)
+                    return refuse(403, "Origine non autorisée")
+            # 2. Taille bornée, et pas de corps « en morceaux » sans taille annoncée.
+            length = request.headers.get("content-length")
+            if length is None and "chunked" in request.headers.get("transfer-encoding", "").lower():
+                return refuse(411, "Taille de la requête requise")
+            limit = UPLOAD_LIMIT if path.endswith(("/logo", "/photo")) else BODY_LIMIT
+            if length and length.isdigit() and int(length) > limit:
+                return refuse(413, "Requête trop volumineuse")
+        response = await call_next(request)
+        h = response.headers
+        h["X-Content-Type-Options"] = "nosniff"
+        h["X-Frame-Options"] = "DENY"
+        h["Referrer-Policy"] = "no-referrer"
+        h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+        h["Content-Security-Policy"] = CSP
+        h["Cross-Origin-Opener-Policy"] = "same-origin"
+        if not dev_mode:
+            h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if path.startswith("/api/") and "cache-control" not in h:
+            h["Cache-Control"] = "no-store"   # jamais de données privées dans un cache
+        return response
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception):
+        security_log.exception("erreur interne sur %s %s", request.method, request.url.path)
+        return JSONResponse({"detail": "Erreur interne. Réessayez, ou contactez le support."}, status_code=500)
 
     def identity(rid: int) -> dict:
         """Nom, logo, couleur et thème d'un restaurant. La couleur est celle choisie par le patron ;
@@ -188,6 +250,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     # --- Authentification du personnel -------------------------------------
     failures: dict[tuple, tuple[int, float]] = {}  # (restaurant, nom) -> (échecs, bloqué jusqu'à)
+    ip_failures: dict[str, list[float]] = {}        # adresse IP -> heures des échecs récents
+    IP_WINDOW, IP_MAX_FAILURES = 600, 30            # 30 échecs en 10 minutes, tous comptes confondus
     SESSION_HOURS = 12
 
     def user_from_cookie(staff_session: str | None = Cookie(default=None)) -> sqlite3.Row:
@@ -215,8 +279,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return user
 
     @app.post("/api/login")
-    def login(body: LoginIn, response: Response):
+    def login(body: LoginIn, request: Request, response: Response):
         key = (body.restaurant or "", body.name)
+        ip = request.client.host if request.client else "inconnue"
+        recent = [t for t in ip_failures.get(ip, []) if t > time.time() - IP_WINDOW]
+        ip_failures[ip] = recent
+        if len(recent) >= IP_MAX_FAILURES:   # quelqu'un essaie beaucoup de comptes depuis la même adresse
+            security_log.warning("connexions bloquées pour l'adresse %s (%d échecs)", ip, len(recent))
+            raise HTTPException(429, "Trop d'essais depuis cette adresse. Réessayez dans quelques minutes.")
         count, until = failures.get(key, (0, 0.0))
         if until > time.time():
             raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
@@ -237,15 +307,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not ok:
             count += 1
             failures[key] = (count, time.time() + 300 if count >= 5 else 0.0)
+            ip_failures.setdefault(ip, []).append(time.time())
+            security_log.warning("connexion échouée : restaurant=%r nom=%r adresse=%s", body.restaurant, body.name, ip)
             raise HTTPException(401, "Restaurant, nom ou mot de passe incorrect")
         failures.pop(key, None)
         if user["restaurant_id"] and not conn.execute(
                 "SELECT active FROM restaurants WHERE id = ?", (user["restaurant_id"],)).fetchone()[0]:
             raise HTTPException(403, "Ce restaurant est suspendu. Contactez le support.")
         token, digest = new_token()
-        conn.execute("INSERT INTO sessions(token_hash, user_id) VALUES (?, ?)", (digest, user["id"]))
-        conn.commit()
-        response.set_cookie("staff_session", token, httponly=True, samesite="strict",
+        with tx():
+            conn.execute("DELETE FROM sessions WHERE created_at < datetime('now', ?)", (f"-{SESSION_HOURS + 1} hours",))  # ménage
+            conn.execute("INSERT INTO sessions(token_hash, user_id) VALUES (?, ?)", (digest, user["id"]))
+        response.set_cookie("staff_session", token, httponly=True, samesite="strict", secure=not dev_mode,
                             max_age=SESSION_HOURS * 3600)
         return {"name": user["name"], "role": user["role"]}
 
@@ -264,6 +337,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                "color": ident["theme"]["light"]["accent"]} if ident else None}
 
     # --- Comptes du personnel (patron, dans son restaurant) ----------------
+    def weak(name: str, password: str) -> None:
+        reason = check_password(name, password)
+        if reason:
+            raise HTTPException(400, reason)
+
     def own_user(user_id: int, actor: sqlite3.Row) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM users WHERE id = ? AND restaurant_id = ?",
                            (user_id, actor["restaurant_id"])).fetchone()
@@ -275,6 +353,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def create_user(body: UserIn, actor: sqlite3.Row = Depends(require())):
         if body.role not in STAFF_ROLES:
             raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(STAFF_ROLES)})")
+        weak(body.name, body.password)
         salt, digest = hash_password(body.password)
         try:
             with tx():
@@ -301,12 +380,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/users/{user_id}/password")
     def reset_password(user_id: int, body: PasswordIn, actor: sqlite3.Row = Depends(require())):
         """Nouveau mot de passe (oubli). Les sessions ouvertes de ce compte sont coupées."""
-        own_user(user_id, actor)
+        target = own_user(user_id, actor)
+        weak(target["name"], body.password)
         salt, digest = hash_password(body.password)
-        conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
-        if user_id != actor["id"]:  # le patron qui change son propre mot de passe reste connecté
-            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-        conn.commit()
+        with tx():
+            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
+            if user_id != actor["id"]:  # le patron qui change son propre mot de passe reste connecté
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         return {"ok": True}
 
     @app.post("/api/users/{user_id}/deactivate")
@@ -976,6 +1056,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Plateforme (administrateur : toi) ---------------------------------
     @app.post("/api/admin/restaurants")
     def create_restaurant(body: RestaurantIn, _: sqlite3.Row = Depends(require_admin)):
+        weak(body.patron_name, body.patron_password)
         salt, digest = hash_password(body.patron_password)
         try:
             with tx():  # tout ou rien : restaurant, patron, cartes et menu d'exemple
@@ -1094,9 +1175,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def admin_reset_patron_password(user_id: int, body: PasswordIn, _: sqlite3.Row = Depends(require_admin)):
         """Un patron a oublié son mot de passe. L'administrateur ne peut changer que celui d'un PATRON
         (pas d'un caissier ni de la cuisine : c'est au patron de s'en occuper)."""
-        u = conn.execute("SELECT id FROM users WHERE id = ? AND role = 'patron' AND restaurant_id IS NOT NULL", (user_id,)).fetchone()
+        u = conn.execute("SELECT id, name FROM users WHERE id = ? AND role = 'patron' AND restaurant_id IS NOT NULL", (user_id,)).fetchone()
         if not u:
             raise HTTPException(404, "Patron introuvable")
+        weak(u["name"], body.password)
         salt, digest = hash_password(body.password)
         with tx():
             conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
@@ -1108,6 +1190,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Ajoute un patron (par exemple quand il n'en reste aucun d'actif)."""
         if not conn.execute("SELECT 1 FROM restaurants WHERE id = ?", (rid,)).fetchone():
             raise HTTPException(404, "Restaurant introuvable")
+        weak(body.name, body.password)
         salt, digest = hash_password(body.password)
         try:
             with tx():
@@ -1123,6 +1206,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/admin/admins")
     def admin_add_admin(body: AdminIn, _: sqlite3.Row = Depends(require_admin)):
+        weak(body.name, body.password)
         salt, digest = hash_password(body.password)
         try:
             with tx():
@@ -1157,6 +1241,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Change son propre mot de passe (il faut connaître l'actuel). Les autres sessions de ce compte sont coupées."""
         if not verify_password(body.current_password, me_["pw_salt"], me_["pw_hash"]):
             raise HTTPException(400, "Le mot de passe actuel est incorrect")
+        weak(me_["name"], body.new_password)
         salt, digest = hash_password(body.new_password)
         with tx():
             conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, me_["id"]))

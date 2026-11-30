@@ -11,7 +11,7 @@ from app.auth import hash_password
 from app.db import DEMO_MENU, connect
 from app.main import create_app
 
-PW = "motdepasse1"
+PW = "Tr0is-Chats-Bleus"
 ONE = {"lines": [{"item_id": 1, "qty": 1}], "payment": "cash"}
 
 
@@ -710,7 +710,7 @@ def _fresh_app(tmp_path, monkeypatch, **env):
 
 
 def test_mobile_money_is_not_offered_until_it_is_really_connected(tmp_path, monkeypatch):
-    app = _fresh_app(tmp_path, monkeypatch, ENV="prod")                               # en production : pas de Mobile Money simulé
+    app = _fresh_app(tmp_path, monkeypatch, ENV="prod", BASE_URL="https://testserver")   # en production : pas de Mobile Money simulé
     c = TestClient(app, base_url="https://testserver")                                # (les cookies Secure ne circulent qu'en HTTPS)
     c.get("/c/tok")
     assert c.get("/api/client/session").json()["mobile_money"] is False
@@ -723,7 +723,7 @@ def test_mobile_money_is_not_offered_until_it_is_really_connected(tmp_path, monk
 
 
 def test_cookies_are_secure_in_production(tmp_path, monkeypatch):
-    app = _fresh_app(tmp_path, monkeypatch, ENV="prod")
+    app = _fresh_app(tmp_path, monkeypatch, ENV="prod", BASE_URL="https://testserver")
     headers = web(app).get("/c/tok").headers.get_list("set-cookie")
     assert len(headers) == 2 and all("Secure" in h and "HttpOnly" in h for h in headers)
 
@@ -1085,3 +1085,150 @@ def test_owner_changes_own_password(app):
     assert other_device.get("/api/me").status_code == 401                                                    # les autres appareils sont coupés
     assert web(app).post("/api/login", json={"restaurant": None, "name": "root", "password": PW}).status_code == 401
     assert login(app, None, "root", "nouveau-mdp-123").get("/api/me").status_code == 200
+
+
+# --- Sécurité ---------------------------------------------------------------------------------------
+
+def _prod_app(tmp_path, monkeypatch):
+    app = _fresh_app(tmp_path, monkeypatch, ENV="prod", BASE_URL="https://commande.exemple.com")
+    from app.db import connect
+    db = connect(app.state.db_path)
+    salt, digest = hash_password(PW)
+    db.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (1,'patron','patron',?,?)", (salt, digest))
+    db.commit()
+    return app, TestClient(app, base_url="https://commande.exemple.com")
+
+
+def test_every_response_carries_the_protection_headers(app):
+    c = web(app)
+    for r in (c.get("/c/tok-mama"), c.get("/r/mama/caisse"), c.get("/static/client.js"), c.get("/api/client/session"), c.get("/c/inconnu")):
+        h = r.headers
+        assert h["x-content-type-options"] == "nosniff" and h["x-frame-options"] == "DENY" and h["referrer-policy"] == "no-referrer"
+        csp = h["content-security-policy"]
+        for part in ("default-src 'self'", "script-src 'self'", "object-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'"):
+            assert part in csp, part
+        assert "unsafe-eval" not in csp and "script-src 'self' 'unsafe" not in csp          # aucun script en ligne ni eval
+        assert "camera=()" in h["permissions-policy"]
+    assert c.get("/api/client/session").headers["cache-control"] == "no-store"              # les réponses privées ne sont jamais mises en cache
+    assert "strict-transport-security" not in c.get("/c/tok-mama").headers                  # HSTS seulement en production (HTTPS)
+
+
+def test_production_forces_https_and_hides_the_api_docs(tmp_path, monkeypatch):
+    app, c = _prod_app(tmp_path, monkeypatch)
+    assert "max-age=31536000" in c.get("/c/tok").headers["strict-transport-security"]
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert c.get(path).status_code == 404, path
+    for bad in ("", "http://commande.exemple.com", "commande.exemple.com", "https://"):
+        monkeypatch.setenv("BASE_URL", bad)
+        monkeypatch.setenv("ENV", "prod")
+        with pytest.raises(RuntimeError, match="BASE_URL"):
+            create_app(str(tmp_path / "refus.db"))                                           # refuse de démarrer, plutôt que tourner mal protégé
+
+
+def test_api_docs_are_available_in_development_only(app):
+    assert web(app).get("/docs").status_code == 200 and web(app).get("/openapi.json").status_code == 200
+
+
+def test_staff_cookie_is_secure_httponly_and_strict_in_production(tmp_path, monkeypatch):
+    app, c = _prod_app(tmp_path, monkeypatch)
+    r = c.post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW})
+    cookie = r.headers["set-cookie"].lower()
+    assert r.status_code == 200 and "secure" in cookie and "httponly" in cookie and "samesite=strict" in cookie
+    assert c.get("/api/me").status_code == 200
+
+
+def test_requests_from_another_site_cannot_change_anything(app):
+    patron = login(app, "mama", "patron")
+    evil = {"Origin": "https://pirate.example"}
+    assert patron.post("/api/menu/items", json={"name": "X", "price": 1}, headers=evil).status_code == 403
+    assert patron.post("/api/menu/items", json={"name": "X", "price": 1}, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert patron.post("/api/menu/items", json={"name": "X", "price": 1}, headers={"Origin": "null"}).status_code == 403
+    assert patron.delete("/api/restaurant/logo", headers=evil).status_code == 403
+    assert patron.put("/api/restaurant", json={"name": "Pirate"}, headers=evil).status_code == 403
+    assert patron.get("/api/restaurant").json()["name"] == "Mama"                           # rien n'a été modifié
+    same = {"Origin": "http://testserver"}                                                   # nos propres pages : acceptées
+    assert patron.post("/api/menu/items", json={"name": "Vrai", "price": 1}, headers=same).status_code == 200
+    assert patron.post("/api/menu/items", json={"name": "Sans origine", "price": 1}).status_code == 200   # outils sans navigateur
+    assert patron.get("/api/restaurant", headers=evil).status_code == 200                    # lire reste possible
+    c = web(app)
+    c.get("/c/tok-mama")
+    assert c.post("/api/orders", json=ONE, headers=evil).status_code == 403                  # même côté client
+
+
+def test_oversized_requests_are_refused_before_being_read(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    assert patron.post("/api/menu/items", content=b'{"name":"' + b"x" * 200_000 + b'","price":1}', headers={"Content-Type": "application/json"}).status_code == 413
+    assert patron.post("/api/restaurant/logo", content=b"0" * 6_100_000).status_code == 413
+    assert _upload(patron, "/api/restaurant/logo", b"0" * 5_500_000).status_code == 400    # sous le plafond des images : lu puis refusé comme image
+    assert c.post("/api/payments/webhook", content=b"x" * 200_000).status_code in (401, 413)
+
+
+def test_weak_passwords_are_refused_everywhere_they_can_be_set(app):
+    root, patron = login(app, None, "root"), login(app, "mama", "patron")
+    pid = root.get("/api/admin/restaurants/1").json()["patrons"][0]["id"]
+    cases = [("court", 422), ("12345678", 400), ("password", 400), ("aaaaaaaaaa", 400), ("nouveaumdp", 200)]
+    for pw, expected in cases[:-1]:
+        assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": pw}).status_code == expected, pw
+        assert root.post(f"/api/admin/users/{pid}/password", json={"password": pw}).status_code == expected, pw
+        assert root.post("/api/admin/admins", json={"name": "adm", "password": pw}).status_code == expected, pw
+        assert root.post("/api/admin/restaurants", json={"name": "Resto", "slug": "resto-test", "patron_name": "pp", "patron_password": pw}).status_code == expected, pw
+    assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": "emp"}).status_code == 422
+    assert patron.post("/api/users", json={"name": "employe-test", "role": "caissier", "password": "Employe-Test"}).status_code == 400   # = son nom
+    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "azertyuiop"}).status_code == 400
+    assert patron.post("/api/users", json={"name": "emp", "role": "caissier", "password": "Un-Bon-Mot-2-Passe"}).status_code == 200
+    assert login(app, "mama", "patron").get("/api/me").status_code == 200                  # les refus n'ont rien cassé
+
+
+def test_one_address_cannot_try_thousands_of_passwords(app):
+    c = web(app)
+    for i in range(30):                                                                      # 30 comptes différents, un essai chacun
+        assert c.post("/api/login", json={"restaurant": "mama", "name": f"inconnu{i}", "password": "essai-numero-1"}).status_code == 401
+    blocked = c.post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW})   # même le bon mot de passe
+    assert blocked.status_code == 429 and "cette adresse" in blocked.json()["detail"]
+
+
+def test_internal_errors_never_leak_details(app):
+    from app.db import connect
+    db = connect(app.state.db_path)
+    db.execute("DROP TABLE order_items"); db.commit()
+    patron = login(app, "mama", "patron")
+    quiet = TestClient(app, base_url="http://testserver", raise_server_exceptions=False, cookies=patron.cookies)
+    r = quiet.get("/api/dashboard")                                                     # cette requête lit order_items, qui n'existe plus
+    assert r.status_code == 500 and r.json() == {"detail": "Erreur interne. Réessayez, ou contactez le support."}
+    assert "sqlite" not in r.text.lower() and "order_items" not in r.text and "Traceback" not in r.text
+
+
+def test_expired_sessions_are_cleaned_up_at_login(app):
+    from app.db import connect
+    db = connect(app.state.db_path)
+    login(app, "mama", "awa")
+    db.execute("UPDATE sessions SET created_at = datetime('now', '-30 hours')"); db.commit()
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+    login(app, "mama", "chef")
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1                   # l'ancienne a été supprimée
+
+
+def test_pages_never_build_html_from_data():
+    """Garde-fou contre l'injection de code (XSS) : les pages affichent les données avec textContent,
+    jamais en les collant dans du HTML. Un plat nommé <img onerror=…> doit rester du texte."""
+    import pathlib, re
+    static = pathlib.Path(__file__).resolve().parent.parent / "app" / "static"
+    for f in static.glob("*.js"):
+        text = f.read_text(encoding="utf-8")
+        for banned in ("eval(", "new Function", "document.write", "insertAdjacentHTML", "outerHTML", ".html("):
+            assert banned not in text, (f.name, banned)
+        for m in re.finditer(r"innerHTML\s*=\s*(.+)", text):
+            assert f.name == "staff.js" and "${" not in m.group(1) and not re.search(r"\+\s*[a-zA-Z_]", m.group(1).split("'")[0]), (f.name, m.group(0)[:60])
+    html_texts = "".join(p.read_text(encoding="utf-8") for p in static.glob("*.html"))
+    assert not re.search(r"<[^>]+\son\w+\s*=", html_texts)                                              # aucun onclick="…" dans les pages
+    assert not re.search(r"<script(?![^>]*\ssrc=)[^>]*>", html_texts)                                      # aucun script en ligne
+
+
+def test_a_hostile_dish_name_is_returned_as_plain_data(app):
+    patron, c = login(app, "mama", "patron"), web(app)
+    evil = '<img src=x onerror=alert(1)>"\'<script>alert(2)</script>'
+    patron.post("/api/menu/items", json={"name": evil, "price": 100, "description": evil})
+    c.get("/c/tok-mama")
+    item = next(i for g in c.get("/api/client/menu").json()["categories"] for i in g["items"] if i["name"] == evil)
+    assert item["description"] == evil                                                       # stocké et renvoyé tel quel, en JSON
+    assert c.get("/api/client/menu").headers["content-type"].startswith("application/json")  # jamais interprété comme une page
