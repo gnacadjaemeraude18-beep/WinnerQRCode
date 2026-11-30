@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS orders (
     device_id      TEXT NOT NULL,               -- téléphone qui a commandé
     total          INTEGER NOT NULL,
     pay_choice     TEXT NOT NULL CHECK (pay_choice IN ('cash','mobile_money')),  -- choisi par le client
+    cash_received_by INTEGER REFERENCES users(id),   -- caissier qui a pris les espèces
+    cash_received_at TEXT,
+    cash_code      TEXT,                        -- code à 4 caractères : le caissier le donne au client après paiement
+    code_tries     INTEGER NOT NULL DEFAULT 0,  -- essais faux du client (5 max, puis nouveau code)
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
     status         TEXT NOT NULL DEFAULT 'en_attente_paiement',
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
@@ -56,6 +60,9 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_method TEXT,                        -- mobile_money | cash | dev
     cash_by        INTEGER REFERENCES users(id) -- caissier qui a encaissé les espèces
 );
+-- Un code n'est unique que parmi les commandes encore en attente d'un même restaurant.
+CREATE UNIQUE INDEX IF NOT EXISTS orders_pending_cash_code
+    ON orders(restaurant_id, cash_code) WHERE status = 'en_attente_paiement' AND cash_code IS NOT NULL;
 CREATE TABLE IF NOT EXISTS order_items (
     order_id INTEGER NOT NULL REFERENCES orders(id),
     item_id  INTEGER NOT NULL REFERENCES menu_items(id),

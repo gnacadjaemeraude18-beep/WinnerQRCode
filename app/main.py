@@ -28,6 +28,9 @@ from .auth import hash_password, new_token, token_hash, verify_password
 from .db import DEMO_MENU, connect, init_db
 
 STATIC = Path(__file__).parent / "static"
+# Pas de 0/O, 1/I/L : le caissier recopie ce que le client lui montre.
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+MAX_CODE_TRIES = 5
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
 PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique")
@@ -42,6 +45,10 @@ class OrderLine(BaseModel):
 class OrderIn(BaseModel):
     lines: list[OrderLine] = Field(min_length=1, max_length=30)
     payment: Literal["cash", "mobile_money"]  # choisi par le client : décide qui voit la commande
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=3, max_length=12)
 
 
 class PaymentChoiceIn(BaseModel):
@@ -305,6 +312,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         qrcode.make(f"{base.rstrip('/')}/c/{card['token']}").save(buf, format="PNG")
         return Response(buf.getvalue(), media_type="image/png")
 
+    def new_code() -> str:
+        return "".join(secrets.choice(CODE_ALPHABET) for _ in range(4))
+
     # --- Client (sans compte) ----------------------------------------------
     def current_card(token: str | None) -> sqlite3.Row:
         row = conn.execute(
@@ -351,33 +361,63 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
-        cur = conn.execute(
-            "INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice) VALUES (?,?,?,?,?)",
-            (c["restaurant_id"], c["number"], sid, total, body.payment))
-        oid = cur.lastrowid
-        conn.executemany(
-            "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
-            [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
-        conn.commit()
+        with tx():
+            cur = conn.execute(
+                "INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice) VALUES (?,?,?,?,?)",
+                (c["restaurant_id"], c["number"], sid, total, body.payment))
+            oid = cur.lastrowid
+            conn.executemany(
+                "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
+                [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
         return {"order_id": oid, "total": total, "payment": body.payment, "status": "en_attente_paiement"}
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
-        row = conn.execute("SELECT id, total, status, pay_choice AS payment FROM orders "
-                           "WHERE id = ? AND device_id = ?", (order_id, sid or "")).fetchone()
+        row = conn.execute(
+            "SELECT id, total, status, pay_choice AS payment, "
+            "(cash_received_by IS NOT NULL) AS cash_received FROM orders WHERE id = ? AND device_id = ?",
+            (order_id, sid or "")).fetchone()
         if not row:
             raise HTTPException(404, "Commande introuvable")
-        return dict(row)
+        out = dict(row)
+        out["cash_received"] = bool(out["cash_received"]) and out["status"] == "en_attente_paiement"
+        return out  # cash_received : le caissier a pris les espèces, le client peut saisir son code
 
     @app.post("/api/orders/{order_id}/payment")
     def change_payment_choice(order_id: int, body: PaymentChoiceIn, sid: str | None = Cookie(default=None)):
-        """Le client change d'avis tant qu'il n'a pas payé (ex. le réseau Mobile Money ne répond pas)."""
+        """Le client change d'avis tant qu'il n'a pas payé (ex. le réseau Mobile Money ne répond pas).
+        Impossible une fois que le caissier a pris les espèces."""
         with tx():
             cur = conn.execute("UPDATE orders SET pay_choice = ? WHERE id = ? AND device_id = ? "
-                               "AND status = 'en_attente_paiement'", (body.payment, order_id, sid or ""))
+                               "AND status = 'en_attente_paiement' AND cash_received_by IS NULL",
+                               (body.payment, order_id, sid or ""))
         if cur.rowcount != 1:
-            raise HTTPException(404, "Commande introuvable ou déjà payée")
+            raise HTTPException(404, "Commande introuvable, déjà payée ou déjà encaissée")
         return {"order_id": order_id, "payment": body.payment}
+
+    @app.post("/api/orders/{order_id}/confirm-cash")
+    def confirm_cash(order_id: int, body: CodeIn, sid: str | None = Cookie(default=None)):
+        """Le client tape le code que le caissier lui a donné après paiement : la commande part en cuisine."""
+        o = conn.execute(
+            "SELECT status, restaurant_id, cash_received_by, cash_code, code_tries FROM orders "
+            "WHERE id = ? AND device_id = ?", (order_id, sid or "")).fetchone()
+        if not o:
+            raise HTTPException(404, "Commande introuvable")
+        if o["status"] != "en_attente_paiement":
+            raise HTTPException(400, "Commande déjà payée")
+        if o["cash_received_by"] is None:
+            raise HTTPException(400, "Le caissier n'a pas encore encaissé votre paiement")
+        if o["code_tries"] >= MAX_CODE_TRIES:
+            raise HTTPException(429, "Trop d'essais : demandez un nouveau code au caissier")
+        if re.sub(r"[\s-]", "", body.code).upper() != o["cash_code"]:
+            with tx():
+                conn.execute("UPDATE orders SET code_tries = code_tries + 1 WHERE id = ?", (order_id,))
+            left = MAX_CODE_TRIES - o["code_tries"] - 1
+            raise HTTPException(400, "Code incorrect" + (f" ({left} essai(s) restant(s))" if left else ". Demandez un nouveau code au caissier"))
+        # Le paiement est attribué au caissier qui a pris les espèces, pas au client.
+        if not mark_paid(order_id, "cash", o["cash_received_by"], o["restaurant_id"]):
+            raise HTTPException(400, "Commande déjà payée")
+        return {"order_id": order_id, "status": "payee"}
 
     # --- Paiement ------------------------------------------------------------
     def mark_paid(order_id: int, method: str, cash_by: int | None = None,
@@ -411,30 +451,65 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Caisse (espèces) -----------------------------------------------------
     @app.get("/api/cashier/pending")
     def pending_orders(user: sqlite3.Row = Depends(require("caissier"))):
+        """Clients qui ont choisi les espèces et ne sont pas encore passés en cuisine. Le code n'apparaît
+        qu'une fois les espèces encaissées : c'est le caissier qui le communique au client."""
         rows = conn.execute(
-            "SELECT id, card_number, total, created_at FROM orders "
-            "WHERE restaurant_id = ? AND status='en_attente_paiement' AND pay_choice = 'cash' "
-            "ORDER BY created_at",
-            (user["restaurant_id"],)).fetchall()
+            "SELECT o.id, o.card_number, o.total, o.created_at, o.cash_received_at, o.cash_code AS code, "
+            "u.name AS received_by FROM orders o LEFT JOIN users u ON u.id = o.cash_received_by "
+            "WHERE o.restaurant_id = ? AND o.status = 'en_attente_paiement' AND o.pay_choice = 'cash' "
+            "ORDER BY o.created_at", (user["restaurant_id"],)).fetchall()
         return [dict(r) for r in rows]
 
-    @app.post("/api/cashier/{order_id}/cash")
-    def pay_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
-        """Le caissier a encaissé les espèces : la commande part en cuisine. On garde son nom."""
-        choice = conn.execute("SELECT pay_choice, status FROM orders WHERE id = ? AND restaurant_id = ?",
-                              (order_id, user["restaurant_id"])).fetchone()
-        if choice and choice["status"] == "en_attente_paiement" and choice["pay_choice"] != "cash":
+    def give_code(order_id: int, user: sqlite3.Row, renew: bool) -> str:
+        """Crée (ou renouvelle) le code de la commande. Le code est unique parmi les commandes en attente."""
+        for _ in range(5):
+            code = new_code()
+            try:
+                with tx():
+                    if renew:
+                        cur = conn.execute(
+                            "UPDATE orders SET cash_code = ?, code_tries = 0 WHERE id = ? AND restaurant_id = ? "
+                            "AND status = 'en_attente_paiement' AND cash_received_by IS NOT NULL",
+                            (code, order_id, user["restaurant_id"]))
+                    else:  # ne réussit que pour le premier caissier : deux clics simultanés, un seul gagnant
+                        cur = conn.execute(
+                            "UPDATE orders SET cash_received_by = ?, cash_received_at = datetime('now'), "
+                            "cash_code = ?, code_tries = 0 WHERE id = ? AND restaurant_id = ? "
+                            "AND status = 'en_attente_paiement' AND pay_choice = 'cash' AND cash_received_by IS NULL",
+                            (user["id"], code, order_id, user["restaurant_id"]))
+                return code if cur.rowcount == 1 else ""
+            except sqlite3.IntegrityError:
+                continue  # même code qu'une autre commande en attente : on en tire un autre
+        raise HTTPException(503, "Réessayez dans un instant")
+
+    @app.post("/api/cashier/{order_id}/receive")
+    def receive_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
+        """Le caissier a pris les espèces : son nom est enregistré et le code s'affiche pour le client.
+        La commande ne part en cuisine que quand le client tape ce code."""
+        o = conn.execute(
+            "SELECT o.card_number, o.total, o.status, o.pay_choice, o.cash_received_by, u.name AS by_name "
+            "FROM orders o LEFT JOIN users u ON u.id = o.cash_received_by "
+            "WHERE o.id = ? AND o.restaurant_id = ?", (order_id, user["restaurant_id"])).fetchone()
+        if not o:
+            raise HTTPException(404, "Commande introuvable")
+        if o["cash_received_by"] is not None:  # un collègue l'a déjà encaissée (même si le client n'a pas encore tapé son code)
+            raise HTTPException(400, f"Déjà encaissée par {o['by_name']}")
+        if o["status"] != "en_attente_paiement":
+            raise HTTPException(404, "Commande introuvable ou déjà payée")
+        if o["pay_choice"] != "cash":
             raise HTTPException(400, "Ce client a choisi de payer par Mobile Money")
-        if not mark_paid(order_id, "cash", user["id"], user["restaurant_id"]):
-            # Deux caissiers ont pu cliquer en même temps : on dit qui l'a déjà encaissée.
-            prev = conn.execute(
-                "SELECT o.payment_method, u.name FROM orders o LEFT JOIN users u ON u.id = o.cash_by "
-                "WHERE o.id = ? AND o.restaurant_id = ? AND o.status != 'en_attente_paiement'",
-                (order_id, user["restaurant_id"])).fetchone()
-            if prev and prev["name"]:
-                raise HTTPException(400, f"Déjà encaissée par {prev['name']}")
-            raise HTTPException(400, "Commande introuvable ou déjà payée")
-        return {"order_id": order_id, "status": "payee"}
+        code = give_code(order_id, user, renew=False)
+        if not code:
+            raise HTTPException(400, "Déjà encaissée par un autre caissier")
+        return {"order_id": order_id, "card_number": o["card_number"], "total": o["total"], "code": code}
+
+    @app.post("/api/cashier/{order_id}/new-code")
+    def new_cash_code(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
+        """Le client s'est trompé trop de fois, ou n'a pas retenu son code : on en donne un nouveau."""
+        code = give_code(order_id, user, renew=True)
+        if not code:
+            raise HTTPException(400, "Cette commande n'attend pas de code")
+        return {"order_id": order_id, "code": code}
 
     # --- Cuisine ----------------------------------------------------------------
     @app.get("/api/kitchen")

@@ -35,3 +35,4 @@ button:disabled { opacity:.4; cursor:not-allowed; }
 .qrcard img { width:100%; display:block; }
 @media print { body { background:#fff; } header, .noprint { display:none !important; } main { padding:0; } .qrcard { border:1px solid #999; } }
 #detail { margin-bottom:16px; }
+.bigcode { font:700 2.6rem/1.1 ui-monospace,"SF Mono",Menlo,Consolas,monospace; letter-spacing:.15em; color:var(--ok); text-align:center; padding:8px 0; }

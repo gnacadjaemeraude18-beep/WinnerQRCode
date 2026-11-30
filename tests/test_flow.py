@@ -51,11 +51,23 @@ def login(app, restaurant, name, password=PW):
     return c
 
 
+CLIENTS = {}  # identifiant de commande -> le téléphone du client qui l'a passée
+
+
+def cash(cashier, oid):
+    """Parcours complet en espèces : le caissier encaisse et lit le code, le client le tape sur son téléphone."""
+    r = cashier.post(f"/api/cashier/{oid}/receive")
+    if r.status_code != 200:
+        return r
+    return CLIENTS[oid].post(f"/api/orders/{oid}/confirm-cash", json={"code": r.json()["code"]})
+
+
 def order(client, token, lines=None, pay="cash"):
     """Un client scanne une carte et commande ; renvoie l'identifiant de commande."""
     assert client.get(f"/c/{token}").status_code == 200
     r = client.post("/api/orders", json={**(lines or ONE), "payment": pay})
     assert r.status_code == 200, r.text
+    CLIENTS[r.json()["order_id"]] = client
     return r.json()["order_id"]
 
 
@@ -107,8 +119,8 @@ def test_cash_payment_remembers_the_cashier(app):
     c, awa, patron = web(app), login(app, "mama", "awa"), login(app, "mama", "patron")
     o1 = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})
     assert awa.get("/api/cashier/pending").json()[0]["total"] == 7000
-    assert awa.post(f"/api/cashier/{o1}/cash").json()["status"] == "payee"
-    assert awa.post(f"/api/cashier/{o1}/cash").status_code == 400  # pas deux fois
+    assert cash(awa, o1).json()["status"] == "payee"
+    assert cash(awa, o1).status_code == 400  # pas deux fois
     d = patron.get("/api/dashboard").json()
     assert d["by_method"]["cash"] == 7000 and d["cash_by_cashier"][0]["name"] == "awa"
 
@@ -191,9 +203,9 @@ def test_a_restaurant_never_sees_another_restaurants_orders(app):
 
 def test_a_cashier_cannot_cash_another_restaurants_order(app):
     oid = order(web(app), "tok-mama")
-    assert login(app, "bobo", "awa").post(f"/api/cashier/{oid}/cash").status_code == 400
+    assert cash(login(app, "bobo", "awa"), oid).status_code == 404       # son code n'existe pas chez bobo
     assert login(app, "bobo", "awa").get("/api/cashier/pending").json() == []
-    assert login(app, "mama", "awa").post(f"/api/cashier/{oid}/cash").status_code == 200
+    assert cash(login(app, "mama", "awa"), oid).status_code == 200
 
 
 def test_a_patron_cannot_touch_another_restaurants_accounts_or_menu(app):
@@ -386,8 +398,8 @@ def test_two_cashiers_cannot_both_cash_the_same_order(app):
     koffi = login(app, "bobo", "koffi")
     oid = order(web(app), "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})  # plats de bobo : 5 à 8
     assert len(awa.get("/api/cashier/pending").json()) == len(koffi.get("/api/cashier/pending").json()) == 1  # même liste
-    assert koffi.post(f"/api/cashier/{oid}/cash").status_code == 200
-    r = awa.post(f"/api/cashier/{oid}/cash")
+    assert cash(koffi, oid).status_code == 200
+    r = cash(awa, oid)
     assert r.status_code == 400 and r.json()["detail"] == "Déjà encaissée par koffi"
     assert awa.get("/api/cashier/pending").json() == []                 # disparue des deux listes
     d = patron.get("/api/dashboard").json()
@@ -398,7 +410,7 @@ def test_patron_cashing_in_is_recorded_under_his_own_name(app):
     """Quand le patron encaisse à la place d'un caissier, c'est lui qui apparaît."""
     patron, c = login(app, "mama", "patron"), web(app)
     oid = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})
-    assert patron.post(f"/api/cashier/{oid}/cash").json()["status"] == "payee"
+    assert cash(patron, oid).json()["status"] == "payee"
     d = patron.get("/api/dashboard").json()
     assert d["cash_by_cashier"] == [{"name": "patron", "orders": 1, "total": 7000}]
     from datetime import date
@@ -406,17 +418,101 @@ def test_patron_cashing_in_is_recorded_under_his_own_name(app):
     assert [(o["cashier"], o["total"]) for o in h] == [("patron", 7000)]
 
 
-# --- Le caissier ne voit que les clients qui paient en espèces -------------------------------
+# --- Espèces : le caissier encaisse, donne un code, le client le tape -------------------------------
 
 def test_cashier_only_sees_orders_where_the_client_chose_cash(app):
     awa, c1, c2 = login(app, "mama", "awa"), web(app), web(app)
     cash_order = order(c1, "tok-mama", pay="cash")
     momo_order = order(c2, "tok-mama", pay="mobile_money")
     assert [o["id"] for o in awa.get("/api/cashier/pending").json()] == [cash_order]   # l'autre est invisible
-    r = awa.post(f"/api/cashier/{momo_order}/cash")                                      # et ne peut pas être validée en cash
+    r = awa.post(f"/api/cashier/{momo_order}/receive")                                   # et ne peut pas être encaissée en cash
     assert r.status_code == 400 and "Mobile Money" in r.json()["detail"]
     assert c2.get(f"/api/orders/{momo_order}").json()["status"] == "en_attente_paiement"
-    assert awa.post(f"/api/cashier/{cash_order}/cash").status_code == 200
+    assert cash(awa, cash_order).status_code == 200
+
+
+def test_cash_flow_cashier_gives_the_code_client_types_it_and_kitchen_gets_the_order(app):
+    from app.main import CODE_ALPHABET
+    awa, chef, patron, c = login(app, "mama", "awa"), login(app, "mama", "chef"), login(app, "mama", "patron"), web(app)
+    oid = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})
+    row = awa.get("/api/cashier/pending").json()[0]
+    assert row["total"] == 7000 and row["code"] is None and row["received_by"] is None   # pas de code avant l'encaissement
+    assert c.get(f"/api/orders/{oid}").json()["cash_received"] is False
+    early = c.post(f"/api/orders/{oid}/confirm-cash", json={"code": "ABCD"})              # le client ne peut pas se servir seul
+    assert early.status_code == 400 and "pas encore encaissé" in early.json()["detail"]
+
+    got = awa.post(f"/api/cashier/{oid}/receive").json()                                  # le caissier prend les espèces
+    code = got["code"]
+    assert got["total"] == 7000 and len(code) == 4 and set(code) <= set(CODE_ALPHABET)
+    row = awa.get("/api/cashier/pending").json()[0]
+    assert row["code"] == code and row["received_by"] == "awa"                           # visible pour qu'il le communique
+    assert c.get(f"/api/orders/{oid}").json()["cash_received"] is True                    # la zone de saisie du client s'active
+    assert chef.get("/api/kitchen").json() == []                                          # toujours rien en cuisine
+
+    bad = c.post(f"/api/orders/{oid}/confirm-cash", json={"code": "ZZZZ"})
+    assert bad.status_code == 400 and "Code incorrect" in bad.json()["detail"]
+    typed = " " + code[:2].lower() + "-" + code[2:].lower() + " "                          # minuscules, espace, tiret : toléré
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": typed}).json()["status"] == "payee"
+    assert len(chef.get("/api/kitchen").json()) == 1                                      # c'est la saisie qui déclenche la cuisine
+    after = c.get(f"/api/orders/{oid}").json()
+    assert after["status"] == "payee" and after["cash_received"] is False
+    assert awa.get("/api/cashier/pending").json() == []
+    d = patron.get("/api/dashboard").json()
+    assert d["cash_by_cashier"] == [{"name": "awa", "orders": 1, "total": 7000}]          # crédité au caissier, pas au client
+
+
+def test_wrong_codes_lock_the_order_until_the_cashier_gives_a_new_one(app):
+    awa, c = login(app, "mama", "awa"), web(app)
+    oid = order(c, "tok-mama")
+    code = awa.post(f"/api/cashier/{oid}/receive").json()["code"]
+    for _ in range(5):
+        assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": "AAAA" if code != "AAAA" else "BBBB"}).status_code == 400
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code}).status_code == 429   # même le bon code : bloqué
+    fresh = awa.post(f"/api/cashier/{oid}/new-code").json()["code"]
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": fresh}).status_code == 200
+    assert awa.post(f"/api/cashier/{oid}/new-code").status_code == 400                      # plus de code une fois payée
+
+
+def test_only_the_first_cashier_is_credited_and_the_second_is_told(app):
+    awa, koffi, patron, c = (login(app, "bobo", "awa"), login(app, "bobo", "koffi"),
+                             login(app, "bobo", "patron"), web(app))
+    oid = order(c, "tok-bobo", {"lines": [{"item_id": 5, "qty": 1}]})                    # plats de bobo : 5 à 8
+    assert len(awa.get("/api/cashier/pending").json()) == len(koffi.get("/api/cashier/pending").json()) == 1
+    code = koffi.post(f"/api/cashier/{oid}/receive").json()["code"]
+    r = awa.post(f"/api/cashier/{oid}/receive")
+    assert r.status_code == 400 and r.json()["detail"] == "Déjà encaissée par koffi"
+    assert awa.get("/api/cashier/pending").json()[0]["received_by"] == "koffi"            # awa voit qui l'a prise
+    assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code}).status_code == 200
+    d = patron.get("/api/dashboard").json()
+    assert d["by_method"]["cash"] == 3500 and d["cash_by_cashier"] == [{"name": "koffi", "orders": 1, "total": 3500}]
+    assert awa.post(f"/api/cashier/{oid}/receive").json()["detail"] == "Déjà encaissée par koffi"  # même après le paiement
+
+
+def test_codes_are_unique_among_waiting_orders(app):
+    from app.main import CODE_ALPHABET
+    awa = login(app, "mama", "awa")
+    ids = [order(web(app), "tok-mama") for _ in range(40)]
+    codes = [awa.post(f"/api/cashier/{i}/receive").json()["code"] for i in ids]
+    assert len(set(codes)) == 40 and all(set(x) <= set(CODE_ALPHABET) for x in codes)
+    assert not set("01OIL") & set(CODE_ALPHABET)                                          # pas de caractères qu'on confond
+
+
+def test_a_code_only_works_for_its_own_order_phone_and_restaurant(app):
+    awa, bobo_awa = login(app, "mama", "awa"), login(app, "bobo", "awa")
+    a, b = web(app), web(app)
+    oa, ob = order(a, "tok-mama"), order(b, "tok-mama")
+    code_a = awa.post(f"/api/cashier/{oa}/receive").json()["code"]
+    assert b.post(f"/api/orders/{oa}/confirm-cash", json={"code": code_a}).status_code == 404   # pas le téléphone de ce client
+    assert b.post(f"/api/orders/{ob}/confirm-cash", json={"code": code_a}).status_code == 400   # ni la commande d'un autre
+    assert bobo_awa.post(f"/api/cashier/{ob}/receive").status_code == 404                       # ni un autre restaurant
+    assert a.post(f"/api/orders/{oa}/confirm-cash", json={"code": code_a}).status_code == 200
+
+
+def test_only_cashiers_take_the_money(app):
+    oid = order(web(app), "tok-mama")
+    assert login(app, "mama", "chef").post(f"/api/cashier/{oid}/receive").status_code == 403
+    assert web(app).post(f"/api/cashier/{oid}/receive").status_code == 401
+    assert login(app, "mama", "patron").post(f"/api/cashier/{oid}/receive").status_code == 200   # le patron dépanne
 
 
 def test_mobile_money_order_is_paid_by_the_operator_and_reaches_the_kitchen(app):
@@ -429,7 +525,7 @@ def test_mobile_money_order_is_paid_by_the_operator_and_reaches_the_kitchen(app)
     assert len(chef.get("/api/kitchen").json()) == 1
 
 
-def test_client_can_switch_payment_method_until_paid(app):
+def test_client_can_switch_payment_method_until_the_cashier_has_the_money(app):
     awa, c, other = login(app, "mama", "awa"), web(app), web(app)
     oid = order(c, "tok-mama", pay="mobile_money")          # ex. le réseau Mobile Money ne répond pas
     assert awa.get("/api/cashier/pending").json() == []
@@ -437,8 +533,8 @@ def test_client_can_switch_payment_method_until_paid(app):
     assert [o["id"] for o in awa.get("/api/cashier/pending").json()] == [oid]            # il apparaît à la caisse
     other.get("/c/tok-mama")
     assert other.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 404  # pas celui d'un autre
-    awa.post(f"/api/cashier/{oid}/cash")
-    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 404       # plus après paiement
+    awa.post(f"/api/cashier/{oid}/receive")
+    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 404       # l'argent est pris : plus de retour
     assert c.get(f"/api/orders/{oid}").json()["payment"] == "cash"
 
 
