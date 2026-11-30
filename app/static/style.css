@@ -1,0 +1,26 @@
+:root { --bg:#0f151c; --card:#18222d; --line:#2c3948; --fg:#eef2f6; --muted:#9aa8b8;
+        --ok:#4cc38f; --wait:#e0a84a; --info:#6aa9ff; --danger:#ef6b6b; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:18px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
+header { display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--line); }
+header h1 { font-size:1.3rem; margin:0; }
+.dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--ok); margin-right:8px; }
+.dot.off { background:var(--danger); }
+main { padding:20px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; display:flex; flex-direction:column; gap:10px; }
+.card h2 { margin:0; font-size:2rem; }
+.card ul { list-style:none; margin:0; padding:0; font-size:1.2rem; }
+.muted { color:var(--muted); font-size:.9rem; }
+.badge { font-size:.8rem; padding:2px 10px; border-radius:20px; border:1px solid currentColor; align-self:flex-start; }
+.s-payee { color:var(--wait); } .s-en_preparation { color:var(--info); } .s-prete { color:var(--ok); }
+button { font:inherit; font-weight:600; padding:12px; border-radius:8px; border:0; background:var(--ok); color:#06150d; cursor:pointer; }
+button.confirm { background:var(--wait); }
+.empty { color:var(--muted); text-align:center; padding:60px 0; }
+.kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:16px; margin-bottom:24px; }
+.kpi b { display:block; font-size:2rem; }
+table { width:100%; border-collapse:collapse; } td,th { padding:8px 4px; border-bottom:1px solid var(--line); text-align:left; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+.overlay { position:fixed; inset:0; background:var(--bg); display:flex; align-items:center; justify-content:center; padding:20px; }
+.overlay form { display:flex; flex-direction:column; gap:12px; width:min(360px,100%); }
+.overlay input { font:inherit; padding:12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); }

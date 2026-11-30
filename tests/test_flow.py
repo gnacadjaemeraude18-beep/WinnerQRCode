@@ -96,3 +96,26 @@ def test_cashier_endpoints_need_staff_key(app):
     c = phone(app)
     assert c.get("/api/cashier/pending").status_code == 401
     assert c.post("/api/cashier/1/cash").status_code == 401  # un client ne peut pas se déclarer payé
+
+
+def test_dashboard_counts_only_paid_orders(app):
+    c = phone(app)
+    c.get("/c/tok7")
+    o1 = c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 2}]}).json()["order_id"]  # 7000
+    o2 = c.post("/api/orders", json={"lines": [{"item_id": 4, "qty": 1}]}).json()["order_id"]  # 500
+    c.post("/api/orders", json=ONE_POULET)  # jamais payée
+    c.post(f"/api/cashier/{o1}/cash", headers=STAFF)
+    c.post(f"/api/dev/pay/{o2}")
+    d = c.get("/api/dashboard", headers=STAFF).json()
+    assert d["revenue"] == 7500 and d["orders"] == 2 and d["pending"] == 1
+    assert d["by_method"]["cash"] == 7000
+    assert d["top_items"][0]["name"] == "Poulet braisé"
+    assert c.get("/api/dashboard").status_code == 401
+
+
+def test_staff_pages_are_served(app):
+    c = phone(app)
+    for page in ("cuisine", "caisse", "patron"):
+        r = c.get(f"/{page}")
+        assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+    assert c.get("/static/staff.js").status_code == 200

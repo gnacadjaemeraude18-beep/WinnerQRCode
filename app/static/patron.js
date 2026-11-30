@@ -1,0 +1,21 @@
+async function load() {
+  const d = await api("/api/dashboard");
+  const main = document.getElementById("main");
+  document.getElementById("info").textContent = "aujourd'hui";
+  main.replaceChildren();
+  const kpis = el("div", "kpis");
+  const k = (label, value) => { const c = el("div", "card kpi"); c.append(el("span", "muted", label), el("b", "", value)); kpis.append(c); };
+  k("Chiffre du jour", fcfa(d.revenue)); k("Commandes payées", String(d.orders));
+  k("Espèces", fcfa(d.by_method.cash || 0)); k("Mobile Money", fcfa(d.by_method.mobile_money || 0));
+  k("En attente de paiement", String(d.pending));
+  main.append(kpis);
+  const card = el("div", "card"); card.append(el("h2", "", "Plats les plus vendus"));
+  if (!d.top_items.length) card.append(el("div", "muted", "Pas encore de vente aujourd'hui"));
+  else {
+    const t = el("table"); 
+    for (const i of d.top_items) { const r = el("tr"); r.append(el("td", "", i.name), el("td", "num", `${i.qty}×`), el("td", "num", fcfa(i.amount))); t.append(r); }
+    card.append(t);
+  }
+  main.append(card);
+}
+poll(load, 10000);

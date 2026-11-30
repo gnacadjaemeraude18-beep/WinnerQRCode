@@ -6,11 +6,16 @@ import os
 import secrets
 import sqlite3
 
+from pathlib import Path
+
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import connect, init_db
 
+STATIC = Path(__file__).parent / "static"
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 
 
@@ -158,6 +163,34 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.execute("UPDATE orders SET status=? WHERE id=?", (new, order_id))
         conn.commit()
         return {"order_id": order_id, "status": new}
+
+    # --- Tableau de bord du patron -----------------------------------------
+    @app.get("/api/dashboard", dependencies=[Depends(staff)])
+    def dashboard():
+        """Chiffres du jour (UTC) : uniquement les commandes payées."""
+        paid = "status != 'en_attente_paiement' AND date(paid_at) = date('now')"
+        tot = conn.execute(
+            f"SELECT COALESCE(SUM(total),0) AS revenue, COUNT(*) AS orders FROM orders WHERE {paid}"
+        ).fetchone()
+        methods = conn.execute(
+            f"SELECT payment_method, SUM(total) AS t FROM orders WHERE {paid} GROUP BY payment_method"
+        ).fetchall()
+        top = conn.execute(
+            "SELECT i.name, SUM(i.qty) AS qty, SUM(i.qty * i.price) AS amount "
+            "FROM order_items i JOIN orders o ON o.id = i.order_id "
+            "WHERE o.status != 'en_attente_paiement' AND date(o.paid_at) = date('now') "
+            "GROUP BY i.name ORDER BY qty DESC LIMIT 5").fetchall()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM orders WHERE status='en_attente_paiement'").fetchone()[0]
+        return {"revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
+                "by_method": {m["payment_method"]: m["t"] for m in methods},
+                "top_items": [dict(r) for r in top]}
+
+    # --- Pages web du personnel --------------------------------------------
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    for name in ("cuisine", "caisse", "patron"):
+        app.add_api_route(f"/{name}", (lambda n=name: FileResponse(STATIC / f"{n}.html")),
+                          methods=["GET"], include_in_schema=False)
 
     return app
 

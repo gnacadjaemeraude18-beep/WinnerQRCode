@@ -20,7 +20,12 @@ Chaque téléphone ne voit que ses propres commandes.
 
 Variables : `STAFF_KEY`, `PAYMENT_SECRET`, `DB_PATH`, `ENV` (`dev` active `/api/dev/pay/{id}`, à mettre sur `prod` en production).
 
+## Pages web du personnel
+Ouvrir sur le navigateur, la clé du personnel est demandée une fois (`STAFF_KEY`) :
+- `/cuisine` : commandes payées, boutons Commencer / Prête / Servie
+- `/caisse` : commandes en attente, bouton « Payé en espèces » (2 clics)
+- `/patron` : chiffre du jour, espèces / Mobile Money, plats les plus vendus
+
 ## Reste à faire (sur PC)
 - [ ] Vraie intégration Mobile Money (Wave / Orange Money / MTN) à la place de `/api/dev/pay`
-- [ ] Interface web : menu client, écran cuisine, tableau de bord patron
 - [ ] HTTPS + déploiement
