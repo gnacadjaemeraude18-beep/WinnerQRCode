@@ -15,7 +15,7 @@ import sqlite3
 import time
 from typing import Literal
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import qrcode
@@ -109,6 +109,21 @@ class CardsIn(BaseModel):
     count: int = Field(ge=1, le=200)
 
 
+class SubscriptionIn(BaseModel):
+    paid_until: str | None = None                       # date précise (AAAA-MM-JJ)
+    extend_days: int | None = Field(default=None, ge=1, le=400)   # ou : prolonger de N jours
+
+
+class AdminIn(BaseModel):
+    name: str = Field(min_length=2, max_length=40)
+    password: str = Field(min_length=8, max_length=100)
+
+
+class OwnPasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=100)
+
+
 class RestaurantIn(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     slug: str = Field(pattern=SLUG_RE)
@@ -123,6 +138,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     pay_secret = os.getenv("PAYMENT_SECRET", "dev-payment-secret")
     dev_mode = os.getenv("ENV", "dev") == "dev"
     # « Le jour » se compte en heure locale (Bénin = UTC+1). Les dates sont stockées en UTC.
+    trial_days = int(os.getenv("TRIAL_DAYS", "30"))   # essai offert à la création d'un restaurant
     stale_hours = int(os.getenv("STALE_HOURS", "6"))  # une commande jamais payée disparaît après ce délai
     # Mobile Money réel pas encore branché : proposé au client seulement en test, ou si on l'active explicitement.
     mobile_money = os.getenv("MOBILE_MONEY_ENABLED", "1" if dev_mode else "0") == "1"
@@ -146,6 +162,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "logo": f"/media/logo/{r['slug']}?v={r['logo_version']}" if r["has_logo"] else None,
                 "color": color, "color_is_auto": r["brand_color"] is None, "logo_color": r["logo_color"],
                 "theme": make_theme(color)}
+
+    def today_local() -> date:
+        return (datetime.now(timezone.utc) + timedelta(hours=tz)).date()
+
+    def subscription(row) -> dict:
+        """État d'abonnement : essai, à jour, bientôt expiré (7 jours) ou expiré. Informatif : rien n'est bloqué."""
+        until = row["paid_until"]
+        if not until:
+            return {"status": "aucun", "paid_until": None, "days_left": None, "on_trial": bool(row["on_trial"]), "plan": row["plan"]}
+        left = (date.fromisoformat(until) - today_local()).days
+        status = "expire" if left < 0 else "bientot" if left <= 7 else "essai" if row["on_trial"] else "actif"
+        return {"status": status, "paid_until": until, "days_left": left, "on_trial": bool(row["on_trial"]), "plan": row["plan"]}
 
     @contextmanager
     def tx():
@@ -951,7 +979,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         salt, digest = hash_password(body.patron_password)
         try:
             with tx():  # tout ou rien : restaurant, patron, cartes et menu d'exemple
-                cur = conn.execute("INSERT INTO restaurants(slug, name) VALUES (?, ?)", (body.slug, body.name))
+                cur = conn.execute("INSERT INTO restaurants(slug, name, paid_until) VALUES (?, ?, ?)",
+                                   (body.slug, body.name, (today_local() + timedelta(days=trial_days)).isoformat()))
                 rid = cur.lastrowid
                 conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
                              (rid, body.patron_name, salt, digest))
@@ -986,6 +1015,154 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/admin/restaurants/{rid}/activate")
     def activate_restaurant(rid: int, _: sqlite3.Row = Depends(require_admin)):
         return set_restaurant_active(rid, 1)
+
+    # --- Page du propriétaire : vue d'ensemble, détail, abonnement, comptes admin ----------------
+    # Règle : l'administrateur voit l'ACTIVITÉ d'un restaurant (nombres, dates), jamais ses commandes ni ses montants.
+    RESTAURANT_ROWS = (
+        "SELECT r.id, r.slug, r.name, r.active, r.created_at, r.paid_until, r.on_trial, r.plan, r.service_mode, "
+        "r.logo IS NOT NULL AS has_logo, "
+        "(SELECT COUNT(*) FROM users u WHERE u.restaurant_id = r.id AND u.active = 1) AS users, "
+        "(SELECT MAX(o.paid_at) FROM orders o WHERE o.restaurant_id = r.id AND o.paid_at IS NOT NULL) AS last_order_at, "
+        "(SELECT COUNT(*) FROM orders o WHERE o.restaurant_id = r.id AND o.paid_at IS NOT NULL "
+        " AND o.paid_at > datetime('now', '-30 days')) AS orders_30d "
+        "FROM restaurants r")
+
+    def restaurant_row(r) -> dict:
+        d = dict(r)
+        d["active"], d["has_logo"] = bool(d["active"]), bool(d["has_logo"])
+        d["subscription"] = subscription(r)
+        for k in ("paid_until", "on_trial", "plan"):
+            d.pop(k)
+        return d
+
+    @app.get("/api/admin/overview")
+    def admin_overview(_: sqlite3.Row = Depends(require_admin)):
+        rows = [restaurant_row(r) for r in conn.execute(RESTAURANT_ROWS).fetchall()]
+        urgency = {"expire": 0, "bientot": 1}            # à traiter en premier : expirés, puis bientôt expirés
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        rows.sort(key=lambda r: urgency.get(r["subscription"]["status"], 2))   # tri stable : les plus récents d'abord ensuite
+        count = lambda st: sum(1 for r in rows if r["subscription"]["status"] == st)
+        paid = "paid_at IS NOT NULL AND paid_at > datetime('now', ?)"
+        return {
+            "restaurants": {"total": len(rows), "active": sum(r["active"] for r in rows),
+                            "suspended": sum(not r["active"] for r in rows),
+                            "without_orders": sum(r["last_order_at"] is None for r in rows)},
+            "orders": {"last_7_days": conn.execute(f"SELECT COUNT(*) FROM orders WHERE {paid}", ("-7 days",)).fetchone()[0],
+                       "last_30_days": conn.execute(f"SELECT COUNT(*) FROM orders WHERE {paid}", ("-30 days",)).fetchone()[0]},
+            "subscriptions": {"trial": count("essai"), "active": count("actif"), "expiring_soon": count("bientot"),
+                              "expired": count("expire"), "none": count("aucun")},
+            "restaurants_list": rows}
+
+    @app.get("/api/admin/restaurants/{rid}")
+    def admin_restaurant(rid: int, _: sqlite3.Row = Depends(require_admin)):
+        r = conn.execute(RESTAURANT_ROWS + " WHERE r.id = ?", (rid,)).fetchone()
+        if not r:
+            raise HTTPException(404, "Restaurant introuvable")
+        out = restaurant_row(r)
+        out["patrons"] = [dict(x) for x in conn.execute(
+            "SELECT id, name, active FROM users WHERE restaurant_id = ? AND role = 'patron' ORDER BY name", (rid,))]
+        out["team"] = {x["role"]: x["n"] for x in conn.execute(
+            "SELECT role, COUNT(*) AS n FROM users WHERE restaurant_id = ? AND active = 1 GROUP BY role", (rid,))}
+        out["cards"] = conn.execute("SELECT COUNT(*) FROM cards WHERE restaurant_id = ?", (rid,)).fetchone()[0]
+        out["menu_items"] = conn.execute("SELECT COUNT(*) FROM menu_items WHERE restaurant_id = ?", (rid,)).fetchone()[0]
+        return out
+
+    @app.post("/api/admin/restaurants/{rid}/subscription")
+    def admin_subscription(rid: int, body: SubscriptionIn, _: sqlite3.Row = Depends(require_admin)):
+        """Enregistre un paiement : « payé jusqu'au… » (date précise) ou « prolonger de N jours »."""
+        r = conn.execute("SELECT paid_until FROM restaurants WHERE id = ?", (rid,)).fetchone()
+        if not r:
+            raise HTTPException(404, "Restaurant introuvable")
+        today = today_local()
+        if body.paid_until:
+            try:
+                until = date.fromisoformat(body.paid_until)
+            except ValueError:
+                raise HTTPException(400, "Date invalide (format AAAA-MM-JJ)")
+            if not today - timedelta(days=365) <= until <= today + timedelta(days=800):
+                raise HTTPException(400, "Date trop éloignée")
+        elif body.extend_days:
+            current = date.fromisoformat(r["paid_until"]) if r["paid_until"] else today
+            until = max(current, today) + timedelta(days=body.extend_days)   # on prolonge à partir de la fin, ou d'aujourd'hui si expiré
+        else:
+            raise HTTPException(400, "Indiquez une date (paid_until) ou un nombre de jours (extend_days)")
+        with tx():
+            conn.execute("UPDATE restaurants SET paid_until = ?, on_trial = 0 WHERE id = ?", (until.isoformat(), rid))
+        return admin_restaurant(rid, _)
+
+    @app.post("/api/admin/users/{user_id}/password")
+    def admin_reset_patron_password(user_id: int, body: PasswordIn, _: sqlite3.Row = Depends(require_admin)):
+        """Un patron a oublié son mot de passe. L'administrateur ne peut changer que celui d'un PATRON
+        (pas d'un caissier ni de la cuisine : c'est au patron de s'en occuper)."""
+        u = conn.execute("SELECT id FROM users WHERE id = ? AND role = 'patron' AND restaurant_id IS NOT NULL", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(404, "Patron introuvable")
+        salt, digest = hash_password(body.password)
+        with tx():
+            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, user_id))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return {"ok": True}
+
+    @app.post("/api/admin/restaurants/{rid}/patrons")
+    def admin_add_patron(rid: int, body: UserIn, _: sqlite3.Row = Depends(require_admin)):
+        """Ajoute un patron (par exemple quand il n'en reste aucun d'actif)."""
+        if not conn.execute("SELECT 1 FROM restaurants WHERE id = ?", (rid,)).fetchone():
+            raise HTTPException(404, "Restaurant introuvable")
+        salt, digest = hash_password(body.password)
+        try:
+            with tx():
+                cur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (?,?,'patron',?,?)",
+                                   (rid, body.name, salt, digest))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Ce nom existe déjà dans ce restaurant")
+        return {"id": cur.lastrowid, "name": body.name, "role": "patron"}
+
+    @app.get("/api/admin/admins")
+    def admin_list_admins(_: sqlite3.Row = Depends(require_admin)):
+        return [dict(r) for r in conn.execute("SELECT id, name, active FROM users WHERE restaurant_id IS NULL ORDER BY name")]
+
+    @app.post("/api/admin/admins")
+    def admin_add_admin(body: AdminIn, _: sqlite3.Row = Depends(require_admin)):
+        salt, digest = hash_password(body.password)
+        try:
+            with tx():
+                cur = conn.execute("INSERT INTO users(restaurant_id, name, role, pw_salt, pw_hash) VALUES (NULL,?,'admin',?,?)",
+                                   (body.name, salt, digest))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Ce nom existe déjà")
+        return {"id": cur.lastrowid, "name": body.name}
+
+    def set_admin_active(user_id: int, active: int, me_: sqlite3.Row):
+        if not conn.execute("SELECT 1 FROM users WHERE id = ? AND restaurant_id IS NULL", (user_id,)).fetchone():
+            raise HTTPException(404, "Administrateur introuvable")
+        if user_id == me_["id"] and not active:
+            raise HTTPException(400, "Vous ne pouvez pas désactiver votre propre compte")
+        with tx():
+            conn.execute("UPDATE users SET active = ? WHERE id = ?", (active, user_id))
+            if not active:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return {"ok": True}
+
+    @app.post("/api/admin/admins/{user_id}/deactivate")
+    def admin_deactivate(user_id: int, me_: sqlite3.Row = Depends(require_admin)):
+        return set_admin_active(user_id, 0, me_)
+
+    @app.post("/api/admin/admins/{user_id}/reactivate")
+    def admin_reactivate(user_id: int, me_: sqlite3.Row = Depends(require_admin)):
+        return set_admin_active(user_id, 1, me_)
+
+    @app.post("/api/admin/me/password")
+    def admin_change_own_password(body: OwnPasswordIn, me_: sqlite3.Row = Depends(require_admin),
+                                  staff_session: str | None = Cookie(default=None)):
+        """Change son propre mot de passe (il faut connaître l'actuel). Les autres sessions de ce compte sont coupées."""
+        if not verify_password(body.current_password, me_["pw_salt"], me_["pw_hash"]):
+            raise HTTPException(400, "Le mot de passe actuel est incorrect")
+        salt, digest = hash_password(body.new_password)
+        with tx():
+            conn.execute("UPDATE users SET pw_salt = ?, pw_hash = ? WHERE id = ?", (salt, digest, me_["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                         (me_["id"], token_hash(staff_session or "")))
+        return {"ok": True}
 
     # --- Pages web ------------------------------------------------------------
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

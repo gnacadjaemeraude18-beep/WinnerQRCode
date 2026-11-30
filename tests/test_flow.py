@@ -934,3 +934,154 @@ def test_a_patron_cannot_touch_another_restaurants_dish_photo(app):
 
 def test_restaurant_page_is_served(app):
     assert web(app).get("/r/mama/restaurant").status_code == 200
+
+
+# --- Page du propriétaire (administrateur de la plateforme) ------------------------------------------
+
+def _set(app, sql, *args):
+    from app.db import connect
+    db = connect(app.state.db_path)
+    db.execute(sql, args)
+    db.commit()
+
+
+def _paid_order(app, rid, days_ago, total=5000):
+    _set(app, "INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice, status, payment_method, paid_at) "
+              "VALUES (?,7,'d',?,'cash','servie','cash', datetime('now', ?))", rid, total, f"-{days_ago} days")
+
+
+def _day(offset):
+    from datetime import date, timedelta
+    return (date.today() + timedelta(days=offset)).isoformat()
+
+
+def test_owner_overview_shows_activity_and_subscriptions_but_never_money(app):
+    root = login(app, None, "root")
+    _paid_order(app, 1, 2); _paid_order(app, 1, 10); _paid_order(app, 1, 40, total=99999)   # mama : 2 récentes, 1 ancienne
+    _set(app, "UPDATE restaurants SET paid_until = ?, on_trial = 0 WHERE id = 1", _day(-3))   # mama : expiré depuis 3 jours
+    _set(app, "UPDATE restaurants SET paid_until = ?, on_trial = 1 WHERE id = 2", _day(+4))    # bobo : essai, bientôt fini
+    o = root.get("/api/admin/overview").json()
+    assert o["restaurants"] == {"total": 2, "active": 2, "suspended": 0, "without_orders": 1}
+    assert o["orders"] == {"last_7_days": 1, "last_30_days": 2}
+    assert o["subscriptions"] == {"trial": 0, "active": 0, "expiring_soon": 1, "expired": 1, "none": 0}
+    rows = o["restaurants_list"]
+    assert [r["slug"] for r in rows] == ["mama", "bobo"]                                      # l'expiré passe en premier
+    mama, bobo = rows
+    assert mama["subscription"]["status"] == "expire" and mama["subscription"]["days_left"] == -3
+    assert bobo["subscription"]["status"] == "bientot" and bobo["subscription"]["on_trial"] is True
+    assert mama["orders_30d"] == 2 and mama["last_order_at"] is not None and bobo["last_order_at"] is None
+    assert mama["users"] == 3 and bobo["users"] == 4
+    text = json.dumps(o)                                                                       # l'activité, jamais l'argent
+    assert "99999" not in text and "5000" not in text
+    assert not {"total", "revenue", "amount"} & set(json.dumps(rows).replace('"', " ").replace(":", " ").split())
+
+
+def test_owner_pages_and_routes_are_for_the_owner_only(app):
+    root, patron, awa = login(app, None, "root"), login(app, "mama", "patron"), login(app, "mama", "awa")
+    routes = [("get", "/api/admin/overview"), ("get", "/api/admin/restaurants/1"), ("get", "/api/admin/admins"),
+              ("post", "/api/admin/restaurants/1/subscription"), ("post", "/api/admin/users/1/password"),
+              ("post", "/api/admin/restaurants/1/patrons"), ("post", "/api/admin/admins"),
+              ("post", "/api/admin/me/password"), ("post", "/api/admin/admins/1/deactivate")]
+    for method, path in routes:
+        assert getattr(web(app), method)(path).status_code == 401, path
+        assert getattr(patron, method)(path).status_code == 403, path
+        assert getattr(awa, method)(path).status_code == 403, path
+    assert root.get("/api/admin/overview").status_code == 200
+
+
+def test_restaurant_detail_gives_team_and_patrons_without_any_money(app):
+    root = login(app, None, "root")
+    _paid_order(app, 2, 1, total=77777)
+    d = root.get("/api/admin/restaurants/2").json()
+    assert d["slug"] == "bobo" and d["team"] == {"patron": 1, "caissier": 2, "cuisine": 1} and d["cards"] == 1 and d["menu_items"] == 4
+    assert [p["name"] for p in d["patrons"]] == ["patron"] and d["orders_30d"] == 1
+    assert "77777" not in json.dumps(d)
+    assert root.get("/api/admin/restaurants/999").status_code == 404
+
+
+def test_new_restaurants_start_with_a_free_trial(app):
+    root = login(app, None, "root")
+    rid = root.post("/api/admin/restaurants", json={"name": "Neuf", "slug": "neuf", "patron_name": "pn", "patron_password": PW}).json()["id"]
+    s = root.get("/api/admin/restaurants/" + str(rid)).json()["subscription"]
+    assert s["on_trial"] is True and s["status"] == "essai" and s["days_left"] in (29, 30) and s["paid_until"] == _day(30)
+
+
+def test_owner_records_payments_and_extends_the_subscription(app):
+    root = login(app, None, "root")
+    _set(app, "UPDATE restaurants SET paid_until = ?, on_trial = 1 WHERE id = 1", _day(-10))   # expiré
+    s = root.post("/api/admin/restaurants/1/subscription", json={"extend_days": 30}).json()["subscription"]
+    assert s["paid_until"] == _day(30) and s["status"] == "actif" and s["on_trial"] is False   # expiré : on repart d'aujourd'hui
+    s = root.post("/api/admin/restaurants/1/subscription", json={"extend_days": 30}).json()["subscription"]
+    assert s["paid_until"] == _day(60)                                                          # à jour : on ajoute à la fin
+    s = root.post("/api/admin/restaurants/1/subscription", json={"paid_until": _day(5)}).json()["subscription"]
+    assert s["paid_until"] == _day(5) and s["status"] == "bientot"                              # date précise (peut corriger une erreur)
+    for bad in ({}, {"paid_until": "demain"}, {"paid_until": _day(3000)}, {"paid_until": _day(-900)}, {"extend_days": 0}, {"extend_days": 9999}):
+        assert root.post("/api/admin/restaurants/1/subscription", json=bad).status_code in (400, 422), bad
+    assert root.post("/api/admin/restaurants/999/subscription", json={"extend_days": 30}).status_code == 404
+    assert root.get("/api/admin/restaurants/1").json()["subscription"]["paid_until"] == _day(5)   # les refus n'ont rien changé
+
+
+def test_an_expired_subscription_blocks_nothing_by_itself(app):
+    _set(app, "UPDATE restaurants SET paid_until = ? WHERE id = 1", _day(-30))
+    c = web(app)
+    c.get("/c/tok-mama")
+    assert order(c, "tok-mama") and login(app, "mama", "awa").get("/api/cashier/pending").status_code == 200   # la suspension reste un choix du propriétaire
+
+
+def test_owner_can_reset_a_patrons_password_but_not_other_staff(app):
+    root, old = login(app, None, "root"), login(app, "mama", "patron")
+    pid = root.get("/api/admin/restaurants/1").json()["patrons"][0]["id"]
+    assert root.post(f"/api/admin/users/{pid}/password", json={"password": "nouveaupass1"}).json() == {"ok": True}
+    assert old.get("/api/me").status_code == 401                                                # ses sessions sont coupées
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW}).status_code == 401
+    assert web(app).post("/api/login", json={"restaurant": "mama", "name": "patron", "password": "nouveaupass1"}).status_code == 200
+    awa = next(u["id"] for u in login(app, "mama", "patron", "nouveaupass1").get("/api/users").json() if u["name"] == "awa")
+    assert root.post(f"/api/admin/users/{awa}/password", json={"password": "pirate12345"}).status_code == 404   # pas un caissier
+    admin_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
+    assert root.post(f"/api/admin/users/{admin_id}/password", json={"password": "pirate12345"}).status_code == 404  # ni un administrateur
+    assert root.post(f"/api/admin/users/{pid}/password", json={"password": "court"}).status_code == 422
+    assert root.post("/api/admin/users/99999/password", json={"password": "nouveaupass1"}).status_code == 404
+
+
+def test_owner_can_add_a_patron_when_none_is_left(app):
+    root = login(app, None, "root")
+    mama = login(app, "mama", "patron")
+    mama_patron = next(u["id"] for u in mama.get("/api/users").json() if u["name"] == "patron")
+    root.post("/api/admin/users/" + str(mama_patron) + "/password", json={"password": "nouveaupass1"})
+    r = root.post("/api/admin/restaurants/1/patrons", json={"name": "relais", "role": "patron", "password": "autrepass123"})
+    assert r.status_code == 200 and r.json()["role"] == "patron"                              # le rôle envoyé est ignoré : toujours patron
+    assert login(app, "mama", "relais", "autrepass123").get("/api/dashboard").status_code == 200
+    assert root.post("/api/admin/restaurants/1/patrons", json={"name": "relais", "role": "patron", "password": PW}).status_code == 409
+    assert root.post("/api/admin/restaurants/999/patrons", json={"name": "zz", "role": "patron", "password": PW}).status_code == 404
+    assert {p["name"] for p in root.get("/api/admin/restaurants/1").json()["patrons"]} == {"patron", "relais"}
+
+
+def test_owner_manages_other_administrators(app):
+    root = login(app, None, "root")
+    assert root.post("/api/admin/admins", json={"name": "adjoint", "password": "court"}).status_code == 422       # 8 caractères minimum
+    new = root.post("/api/admin/admins", json={"name": "adjoint", "password": "motdepasse-adjoint"}).json()
+    assert root.post("/api/admin/admins", json={"name": "adjoint", "password": "motdepasse-adjoint"}).status_code == 409
+    adj = login(app, None, "adjoint", "motdepasse-adjoint")
+    assert adj.get("/api/admin/overview").status_code == 200 and adj.get("/api/kitchen").status_code == 403    # admin, jamais un restaurant
+    assert {a["name"] for a in root.get("/api/admin/admins").json()} == {"root", "adjoint"}
+    assert root.post(f"/api/admin/admins/{new['id']}/deactivate").status_code == 200
+    assert adj.get("/api/me").status_code == 401                                                             # coupé aussitôt
+    assert web(app).post("/api/login", json={"restaurant": None, "name": "adjoint", "password": "motdepasse-adjoint"}).status_code == 401
+    assert root.post(f"/api/admin/admins/{new['id']}/reactivate").status_code == 200
+    assert login(app, None, "adjoint", "motdepasse-adjoint").get("/api/me").status_code == 200
+    my_id = next(a["id"] for a in root.get("/api/admin/admins").json() if a["name"] == "root")
+    assert root.post(f"/api/admin/admins/{my_id}/deactivate").status_code == 400                             # pas soi-même
+    patron_id = next(u["id"] for u in login(app, "mama", "patron").get("/api/users").json() if u["name"] == "patron")
+    assert root.post(f"/api/admin/admins/{patron_id}/deactivate").status_code == 404                         # pas un patron par ce chemin
+
+
+def test_owner_changes_own_password(app):
+    root, other_device = login(app, None, "root"), login(app, None, "root")
+    bad = root.post("/api/admin/me/password", json={"current_password": "faux-mot-de-passe", "new_password": "nouveau-mdp-123"})
+    assert bad.status_code == 400 and "actuel" in bad.json()["detail"]
+    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "court"}).status_code == 422
+    assert root.post("/api/admin/me/password", json={"current_password": PW, "new_password": "nouveau-mdp-123"}).json() == {"ok": True}
+    assert root.get("/api/me").status_code == 200                                                            # cette session continue
+    assert other_device.get("/api/me").status_code == 401                                                    # les autres appareils sont coupés
+    assert web(app).post("/api/login", json={"restaurant": None, "name": "root", "password": PW}).status_code == 401
+    assert login(app, None, "root", "nouveau-mdp-123").get("/api/me").status_code == 200

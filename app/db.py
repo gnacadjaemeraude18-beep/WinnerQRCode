@@ -14,7 +14,11 @@ CREATE TABLE IF NOT EXISTS restaurants (
     logo_version INTEGER NOT NULL DEFAULT 0,    -- change à chaque envoi : sert à rafraîchir le cache
     logo_color   TEXT,                          -- couleur dominante du logo, calculée à l'envoi
     brand_color  TEXT,                          -- couleur choisie ; vide = automatique (couleur du logo)
-    service_mode TEXT NOT NULL DEFAULT 'table' CHECK (service_mode IN ('table','comptoir'))
+    service_mode TEXT NOT NULL DEFAULT 'table' CHECK (service_mode IN ('table','comptoir')),
+    -- Abonnement, suivi à la main par l'administrateur de la plateforme (rien n'est bloqué automatiquement).
+    plan         TEXT NOT NULL DEFAULT 'standard',
+    paid_until   TEXT,                          -- date (AAAA-MM-JJ) jusqu'à laquelle le restaurant est à jour
+    on_trial     INTEGER NOT NULL DEFAULT 1     -- 1 tant que le restaurant n'a rien payé (période d'essai)
 );
 -- Comptes : admin (plateforme, sans restaurant) ou personnel d'un restaurant.
 CREATE TABLE IF NOT EXISTS users (
