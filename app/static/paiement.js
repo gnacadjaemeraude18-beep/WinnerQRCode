@@ -11,7 +11,8 @@ async function act(fn, ok) {
 
 function stateBadge() {
   const b = el("span"); b.style.cssText = "border-radius:99px;padding:3px 12px;font-weight:600;border:1px solid currentColor";
-  if (!st.configured) { b.textContent = "Non configuré"; b.style.color = "var(--muted)"; }
+  if (st.key_unreadable) { b.textContent = "Clé illisible : à ressaisir"; b.style.color = "var(--danger)"; }
+  else if (!st.configured) { b.textContent = "Non configuré"; b.style.color = "var(--muted)"; }
   else if (!st.enabled) { b.textContent = "Configuré, désactivé"; b.style.color = "var(--wait)"; }
   else { b.textContent = `Activé (${st.mode === "live" ? "réel" : "test"})`; b.style.color = "var(--ok)"; }
   return b;
@@ -24,6 +25,10 @@ function render() {
   const intro = el("div", "card"); intro.append(el("h2", "", "Recevoir les paiements Mobile Money"));
   intro.append(el("p", "", "Vos clients paient avec leur téléphone, et l'argent va directement sur VOTRE compte de paiement. Nous ne le touchons jamais."));
   const row = el("div", "chips"); row.append(el("span", "muted", "État :"), stateBadge()); intro.append(row);
+  if (st.key_unreadable) {
+    const w = el("div", "card", "Votre clé enregistrée n'est plus lisible : la clé de chiffrement du serveur a changé depuis. Vos clients ne voient plus le paiement Mobile Money. Collez à nouveau votre clé secrète ci-dessous et enregistrez.");
+    w.style.cssText = "border-color:var(--danger);margin-top:12px"; intro.append(w);
+  }
   if (!st.master_enabled) intro.append(el("p", "muted small", "Le paiement en ligne n'est pas encore ouvert sur la plateforme : vos clients ne le verront pas tant qu'il n'est pas activé par le propriétaire du service."));
   main.append(intro);
 
@@ -32,7 +37,7 @@ function render() {
   const prov = el("select", "field"); for (const p of st.providers) prov.append(new Option(LABEL[p] || p, p)); prov.value = st.provider || st.providers[0];
   const mode = el("select", "field"); mode.append(new Option("Test (aucun vrai argent)", "sandbox"), new Option("Réel", "live")); mode.value = st.mode || "sandbox";
   const key = el("input", "field"); key.type = "password"; key.autocomplete = "off"; key.spellcheck = false; key.pattern = "\\S{16,200}"; key.title = "Collez la clé secrète de votre compte, sans espaces";
-  key.placeholder = st.configured ? `Clé enregistrée (…${st.key_hint}). Laissez vide pour la garder` : "Clé secrète de votre compte de paiement";
+  key.placeholder = st.key_unreadable ? "Collez à nouveau votre clé secrète" : st.configured ? `Clé enregistrée (…${st.key_hint}). Laissez vide pour la garder` : "Clé secrète de votre compte de paiement";
   key.className = "field wide";
   const en = el("label"); en.className = "wide"; en.style.cssText = "display:flex;gap:8px;align-items:center";
   const cb = el("input"); cb.type = "checkbox"; cb.checked = st.enabled; en.append(cb, " Proposer le paiement Mobile Money à mes clients");

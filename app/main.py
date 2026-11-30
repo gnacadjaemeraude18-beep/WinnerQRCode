@@ -239,9 +239,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def pay_settings(rid: int):
         return conn.execute("SELECT * FROM payment_settings WHERE restaurant_id = ?", (rid,)).fetchone()
 
+    def key_readable(settings) -> bool:
+        """La clé enregistrée est-elle encore lisible avec la clé de chiffrement actuelle (SECRETS_KEY) ?
+        Non si SECRETS_KEY a changé depuis l'enregistrement : le patron doit alors ressaisir sa clé."""
+        try:
+            box.decrypt(settings["secret_enc"])
+            return True
+        except ValueError:
+            return False
+
     def online_ready(rid: int) -> bool:
         s_ = pay_settings(rid)
-        return bool(s_ and s_["enabled"])
+        return bool(s_ and s_["enabled"] and key_readable(s_))   # une clé illisible n'est pas proposée aux clients
 
     def mobile_ok(rid: int) -> bool:
         """Le client peut-il choisir Mobile Money ? Oui si l'interrupteur général est ouvert ET que le restaurant a
@@ -1083,7 +1092,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not o or o["status"] != "en_attente_paiement" or o["pay_choice"] != "mobile_money":
             raise HTTPException(400, "Cette commande ne peut pas être payée par Mobile Money")
         settings = pay_settings(rid)
-        if not settings or not settings["enabled"]:
+        if not online_ready(rid):
             if dev_mode and mobile_master:
                 return {"simulation": True}
             raise HTTPException(400, "Le paiement Mobile Money n'est pas disponible. Payez en espèces à la caisse.")
@@ -1115,6 +1124,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         public = (base_url or str(request.base_url)).rstrip("/")
         return {"configured": bool(s_), "provider": s_["provider"] if s_ else None, "mode": s_["mode"] if s_ else None,
                 "key_hint": s_["key_hint"] if s_ else None, "enabled": bool(s_ and s_["enabled"]),
+                "key_unreadable": bool(s_ and not key_readable(s_)),
                 "webhook_url": f"{public}/api/payments/webhook/{slug}", "providers": sorted(app.state.providers),
                 "master_enabled": mobile_master}
 

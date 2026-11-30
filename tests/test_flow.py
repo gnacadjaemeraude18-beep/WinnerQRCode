@@ -383,8 +383,7 @@ def test_patron_cashing_in_is_recorded_under_his_own_name(app):
     assert cash(patron, oid).json()["status"] == "payee"
     d = patron.get("/api/dashboard").json()
     assert d["cash_by_cashier"] == [{"name": "patron", "orders": 1, "total": 7000}]
-    from datetime import date
-    h = patron.get("/api/history/orders", params={"day": date.today().isoformat()}).json()
+    h = patron.get("/api/history/orders", params={"day": _day(0)}).json()
     assert [(o["cashier"], o["total"]) for o in h] == [("patron", 7000)]
 
 
@@ -524,7 +523,7 @@ def test_nothing_is_credited_to_the_cashier_until_the_client_has_typed_the_code(
     d = patron.get("/api/dashboard").json()
     assert d["cash_by_cashier"] == [] and d["revenue"] == 0 and d["orders"] == 0   # pas encore au compte du caissier
     assert d["pending"] == 1 and chef.get("/api/kitchen").json() == []             # ni en cuisine
-    day = __import__("datetime").date.today().isoformat()
+    day = _day(0)
     assert patron.get("/api/history/orders", params={"day": day}).json() == []     # ni dans l'historique
     assert c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code}).status_code == 200   # le client valide son code
     assert len(chef.get("/api/kitchen").json()) == 1                               # la commande part en cuisine
@@ -924,8 +923,10 @@ def _paid_order(app, rid, days_ago, total=5000):
 
 
 def _day(offset):
-    from datetime import date, timedelta
-    return (date.today() + timedelta(days=offset)).isoformat()
+    """La date du jour comme le SERVEUR la compte (heure du Bénin, UTC+1), pas celle de la machine : sinon les tests
+    se trompent d'un jour entre 23 h et minuit en heure universelle."""
+    from datetime import datetime, timedelta, timezone
+    return ((datetime.now(timezone.utc) + timedelta(hours=1)).date() + timedelta(days=offset)).isoformat()
 
 
 def test_owner_overview_shows_activity_and_subscriptions_but_never_money(app):
@@ -2069,3 +2070,44 @@ def test_a_card_link_can_be_shared_and_opens_the_client_page(app):
     assert patron.get("/api/cards/99/link").status_code == 404
     assert login(app, "bobo", "patron").get("/api/cards/7/link").json()["url"].endswith("/c/tok-bobo")   # chacun ses cartes
     assert awa.get("/api/cards/7/link").status_code == 403 and web(app).get("/api/cards/7/link").status_code == 401
+
+
+def test_a_payment_key_that_can_no_longer_be_read_is_reported_and_not_offered_to_clients(app, fake):
+    """Cas réel : SECRETS_KEY a changé après l'enregistrement de la clé. Plus d'erreur 502 mystérieuse chez le client."""
+    from app.db import connect
+    from app.secrets_box import SecretsBox, generate_key
+    patron, c = login(app, "mama", "patron"), web(app)
+    _enable_online_payment(patron)
+    c.get("/c/tok-mama")
+    assert c.get("/api/client/session").json()["online_payment"] is True and patron.get("/api/payments/settings").json()["key_unreadable"] is False
+    oid = order(web(app), "tok-mama", pay="mobile_money")
+    db = connect(app.state.db_path)
+    db.execute("UPDATE payment_settings SET secret_enc = ?", (SecretsBox(generate_key()).encrypt(SECRET),)); db.commit()   # chiffrée avec une AUTRE clé
+    view = patron.get("/api/payments/settings").json()
+    assert view["key_unreadable"] is True and view["enabled"] is True and SECRET not in json.dumps(view)               # le patron le voit
+    sess = c.get("/api/client/session").json()
+    assert sess["online_payment"] is False and sess["simulation"] is True                                              # développement : retour au paiement simulé
+    client = web(app)
+    client.get("/c/tok-mama")
+    r = client.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code in (200, 400) and r.status_code != 502                                                       # plus de 502 : un message clair, ou la simulation
+    fixed = patron.put("/api/payments/settings", json={"provider": "fake", "mode": "sandbox", "secret_key": SECRET, "enabled": True}).json()
+    assert fixed["key_unreadable"] is False                                                                           # ressaisir la clé répare tout
+    assert c.get("/api/client/session").json()["online_payment"] is True
+
+
+def test_in_production_an_unreadable_key_removes_mobile_money_for_clients(tmp_path, monkeypatch):
+    from app.db import connect
+    from app.secrets_box import SecretsBox, generate_key
+    monkeypatch.setenv("MOBILE_MONEY_ENABLED", "1")
+    app, c = _prod_app(tmp_path, monkeypatch)
+    app.state.providers["fake"] = FakeProvider()
+    patron = TestClient(app, base_url="https://commande.exemple.com")
+    patron.post("/api/login", json={"restaurant": "mama", "name": "patron", "password": PW})
+    patron.put("/api/payments/settings", json={"provider": "fake", "mode": "live", "secret_key": SECRET, "enabled": True})
+    c.get("/c/tok")
+    assert c.get("/api/client/session").json()["mobile_money"] is True
+    db = connect(app.state.db_path)
+    db.execute("UPDATE payment_settings SET secret_enc = ?", (SecretsBox(generate_key()).encrypt(SECRET),)); db.commit()
+    assert c.get("/api/client/session").json()["mobile_money"] is False                                               # le client ne le voit plus
+    assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "mobile_money"}).status_code == 400
