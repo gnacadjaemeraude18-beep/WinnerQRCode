@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import time
+from typing import Literal
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -40,6 +41,11 @@ class OrderLine(BaseModel):
 
 class OrderIn(BaseModel):
     lines: list[OrderLine] = Field(min_length=1, max_length=30)
+    payment: Literal["cash", "mobile_money"]  # choisi par le client : décide qui voit la commande
+
+
+class PaymentChoiceIn(BaseModel):
+    payment: Literal["cash", "mobile_money"]
 
 
 class LoginIn(BaseModel):
@@ -346,22 +352,32 @@ def create_app(db_path: str | None = None) -> FastAPI:
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
         cur = conn.execute(
-            "INSERT INTO orders(restaurant_id, card_number, device_id, total) VALUES (?,?,?,?)",
-            (c["restaurant_id"], c["number"], sid, total))
+            "INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice) VALUES (?,?,?,?,?)",
+            (c["restaurant_id"], c["number"], sid, total, body.payment))
         oid = cur.lastrowid
         conn.executemany(
             "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
             [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
         conn.commit()
-        return {"order_id": oid, "total": total, "status": "en_attente_paiement"}
+        return {"order_id": oid, "total": total, "payment": body.payment, "status": "en_attente_paiement"}
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
-        row = conn.execute("SELECT id, total, status FROM orders WHERE id = ? AND device_id = ?",
-                           (order_id, sid or "")).fetchone()
+        row = conn.execute("SELECT id, total, status, pay_choice AS payment FROM orders "
+                           "WHERE id = ? AND device_id = ?", (order_id, sid or "")).fetchone()
         if not row:
             raise HTTPException(404, "Commande introuvable")
         return dict(row)
+
+    @app.post("/api/orders/{order_id}/payment")
+    def change_payment_choice(order_id: int, body: PaymentChoiceIn, sid: str | None = Cookie(default=None)):
+        """Le client change d'avis tant qu'il n'a pas payé (ex. le réseau Mobile Money ne répond pas)."""
+        with tx():
+            cur = conn.execute("UPDATE orders SET pay_choice = ? WHERE id = ? AND device_id = ? "
+                               "AND status = 'en_attente_paiement'", (body.payment, order_id, sid or ""))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Commande introuvable ou déjà payée")
+        return {"order_id": order_id, "payment": body.payment}
 
     # --- Paiement ------------------------------------------------------------
     def mark_paid(order_id: int, method: str, cash_by: int | None = None,
@@ -397,13 +413,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def pending_orders(user: sqlite3.Row = Depends(require("caissier"))):
         rows = conn.execute(
             "SELECT id, card_number, total, created_at FROM orders "
-            "WHERE restaurant_id = ? AND status='en_attente_paiement' ORDER BY created_at",
+            "WHERE restaurant_id = ? AND status='en_attente_paiement' AND pay_choice = 'cash' "
+            "ORDER BY created_at",
             (user["restaurant_id"],)).fetchall()
         return [dict(r) for r in rows]
 
     @app.post("/api/cashier/{order_id}/cash")
     def pay_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
         """Le caissier a encaissé les espèces : la commande part en cuisine. On garde son nom."""
+        choice = conn.execute("SELECT pay_choice, status FROM orders WHERE id = ? AND restaurant_id = ?",
+                              (order_id, user["restaurant_id"])).fetchone()
+        if choice and choice["status"] == "en_attente_paiement" and choice["pay_choice"] != "cash":
+            raise HTTPException(400, "Ce client a choisi de payer par Mobile Money")
         if not mark_paid(order_id, "cash", user["id"], user["restaurant_id"]):
             # Deux caissiers ont pu cliquer en même temps : on dit qui l'a déjà encaissée.
             prev = conn.execute(

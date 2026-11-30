@@ -12,7 +12,7 @@ from app.db import DEMO_MENU, connect
 from app.main import create_app
 
 PW = "motdepasse1"
-ONE = {"lines": [{"item_id": 1, "qty": 1}]}
+ONE = {"lines": [{"item_id": 1, "qty": 1}], "payment": "cash"}
 
 
 @pytest.fixture
@@ -51,10 +51,10 @@ def login(app, restaurant, name, password=PW):
     return c
 
 
-def order(client, token, lines=None):
+def order(client, token, lines=None, pay="cash"):
     """Un client scanne une carte et commande ; renvoie l'identifiant de commande."""
     assert client.get(f"/c/{token}").status_code == 200
-    r = client.post("/api/orders", json=lines or ONE)
+    r = client.post("/api/orders", json={**(lines or ONE), "payment": pay})
     assert r.status_code == 200, r.text
     return r.json()["order_id"]
 
@@ -213,7 +213,7 @@ def test_a_client_cannot_order_another_restaurants_dish(app):
     c = web(app)
     c.get("/c/tok-mama")
     bobo_item = login(app, "bobo", "patron").post("/api/menu/items", json={"name": "Secret", "price": 100}).json()["id"]
-    r = c.post("/api/orders", json={"lines": [{"item_id": bobo_item, "qty": 1}]})
+    r = c.post("/api/orders", json={"payment": "cash", "lines": [{"item_id": bobo_item, "qty": 1}]})
     assert r.status_code == 400
     names = [i["name"] for i in c.get("/api/menu").json()]
     assert "Secret" not in names and "Poulet braisé" in names
@@ -239,7 +239,7 @@ def test_patron_edits_the_menu(app):
     assert "Attiéké poisson" in [i["name"] for i in c.get("/api/menu").json()]
     patron.patch(f"/api/menu/items/{new}", json={"available": False})
     assert "Attiéké poisson" not in [i["name"] for i in c.get("/api/menu").json()]
-    assert c.post("/api/orders", json={"lines": [{"item_id": new, "qty": 1}]}).status_code == 400
+    assert c.post("/api/orders", json={"payment": "cash", "lines": [{"item_id": new, "qty": 1}]}).status_code == 400
     assert patron.post("/api/menu/items", json={"name": "Gratuit?", "price": -5}).status_code == 422
 
 
@@ -322,10 +322,10 @@ def history_db(app, tmp_path):
         (2, 99999, "cash", None, "2026-03-10 12:00:00"),    # autre restaurant : ne doit jamais apparaître
     ]
     for rid, total, method, cashier, paid_at in rows:
-        cur = conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total, status, payment_method, cash_by, paid_at) "
-                           "VALUES (?,7,'d',?,'servie',?,?,?)", (rid, total, method, cashier, paid_at))
+        cur = conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice, status, payment_method, cash_by, paid_at) "
+                           "VALUES (?,7,'d',?,?,'servie',?,?,?)", (rid, total, "cash" if method == "cash" else "mobile_money", method, cashier, paid_at))
         conn.execute("INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,1,'Poulet braisé',?,1)", (cur.lastrowid, total))
-    conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total) VALUES (1,7,'d',500)")  # jamais payée
+    conn.execute("INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice) VALUES (1,7,'d',500,'cash')")  # jamais payée
     conn.commit()
     return app
 
@@ -404,3 +404,46 @@ def test_patron_cashing_in_is_recorded_under_his_own_name(app):
     from datetime import date
     h = patron.get("/api/history/orders", params={"day": date.today().isoformat()}).json()
     assert [(o["cashier"], o["total"]) for o in h] == [("patron", 7000)]
+
+
+# --- Le caissier ne voit que les clients qui paient en espèces -------------------------------
+
+def test_cashier_only_sees_orders_where_the_client_chose_cash(app):
+    awa, c1, c2 = login(app, "mama", "awa"), web(app), web(app)
+    cash_order = order(c1, "tok-mama", pay="cash")
+    momo_order = order(c2, "tok-mama", pay="mobile_money")
+    assert [o["id"] for o in awa.get("/api/cashier/pending").json()] == [cash_order]   # l'autre est invisible
+    r = awa.post(f"/api/cashier/{momo_order}/cash")                                      # et ne peut pas être validée en cash
+    assert r.status_code == 400 and "Mobile Money" in r.json()["detail"]
+    assert c2.get(f"/api/orders/{momo_order}").json()["status"] == "en_attente_paiement"
+    assert awa.post(f"/api/cashier/{cash_order}/cash").status_code == 200
+
+
+def test_mobile_money_order_is_paid_by_the_operator_and_reaches_the_kitchen(app):
+    c, chef = web(app), login(app, "mama", "chef")
+    oid = order(c, "tok-mama", pay="mobile_money")
+    assert chef.get("/api/kitchen").json() == []
+    body = json.dumps({"order_id": oid, "status": "success"}).encode()
+    sig = hmac.new(b"dev-payment-secret", body, hashlib.sha256).hexdigest()
+    assert c.post("/api/payments/webhook", content=body, headers={"X-Signature": sig}).json()["ok"]
+    assert len(chef.get("/api/kitchen").json()) == 1
+
+
+def test_client_can_switch_payment_method_until_paid(app):
+    awa, c, other = login(app, "mama", "awa"), web(app), web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")          # ex. le réseau Mobile Money ne répond pas
+    assert awa.get("/api/cashier/pending").json() == []
+    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "cash"}).json()["payment"] == "cash"
+    assert [o["id"] for o in awa.get("/api/cashier/pending").json()] == [oid]            # il apparaît à la caisse
+    other.get("/c/tok-mama")
+    assert other.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 404  # pas celui d'un autre
+    awa.post(f"/api/cashier/{oid}/cash")
+    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 404       # plus après paiement
+    assert c.get(f"/api/orders/{oid}").json()["payment"] == "cash"
+
+
+def test_payment_choice_is_required_and_validated(app):
+    c = web(app)
+    c.get("/c/tok-mama")
+    assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}]}).status_code == 422        # obligatoire
+    assert c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "bitcoin"}).status_code == 422

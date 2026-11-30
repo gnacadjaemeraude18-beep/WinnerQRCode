@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS orders (
     card_number    INTEGER NOT NULL,
     device_id      TEXT NOT NULL,               -- téléphone qui a commandé
     total          INTEGER NOT NULL,
+    pay_choice     TEXT NOT NULL CHECK (pay_choice IN ('cash','mobile_money')),  -- choisi par le client
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
     status         TEXT NOT NULL DEFAULT 'en_attente_paiement',
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),

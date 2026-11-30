@@ -5,7 +5,7 @@ Plateforme de commande par QR code pour restaurants. Plusieurs restaurants, isol
 
 ## Principe (pour un restaurant)
 1. Des cartes QR numérotées sont dans une boîte à l'entrée. Carte dans la boîte = libre, carte sur une table = occupée. Le logiciel ne suit pas l'état des cartes : la boîte fait foi.
-2. Le client prend une carte, s'assoit, la scanne et choisit ses plats : la commande passe en `en_attente_paiement`.
+2. Le client prend une carte, s'assoit, la scanne, choisit ses plats **et son moyen de paiement (espèces ou Mobile Money)** : la commande passe en `en_attente_paiement`. Il peut changer d'avis tant qu'il n'a pas payé (`POST /api/orders/{id}/payment`).
 3. Le paiement est confirmé : la commande passe en `payee` et apparaît en cuisine. Deux façons : Mobile Money (webhook signé HMAC) ou espèces (un caissier connecté valide l'encaissement, son nom est gardé).
 4. Cuisine : `payee` -> `en_preparation` -> `prete` -> `servie`. Le serveur apporte le plat à la table de la carte.
 5. Le client part : la carte retourne dans la boîte. Rien à faire dans le logiciel.
@@ -17,7 +17,7 @@ Une seule base, chaque donnée porte son `restaurant_id`. Le restaurant est touj
 |---|---|---|
 | `admin` (plateforme) | `/admin` | Crée, suspend, réactive des restaurants. N'a pas accès aux données d'un restaurant. |
 | `patron` | `/r/<slug>/patron` | Tout dans son restaurant : chiffres du jour, historique, menu, cartes QR, comptes |
-| `caissier` | `/r/<slug>/caisse` | Voir les commandes en attente, valider les espèces (nom enregistré). Plusieurs caissiers possibles : une commande ne peut être encaissée qu'une fois, et le second est informé de qui l'a fait. |
+| `caissier` | `/r/<slug>/caisse` | Voir **seulement** les commandes dont le client a choisi les espèces, et les valider (nom enregistré). Une commande Mobile Money n'apparaît pas et ne peut pas être validée en espèces. Plusieurs caissiers possibles : une commande ne peut être encaissée qu'une fois, et le second est informé de qui l'a fait. |
 | `cuisine` | `/r/<slug>/cuisine` | Commandes payées, les faire avancer |
 
 Un restaurant suspendu : son personnel est déconnecté aussitôt et ses clients ne peuvent plus scanner ni commander.
@@ -41,4 +41,4 @@ Page `/r/<slug>/historique` : période au choix (aujourd'hui, 7 jours, 30 jours,
 - [ ] Paiement Mobile Money réel, un compte marchand par restaurant (via un agrégateur), secret de webhook par restaurant
 - [ ] Hébergement : HTTPS, sauvegardes de la base, nom de domaine
 - [ ] Abonnement et facturation
-- [ ] Écran du client (hors périmètre pour l'instant, l'API est prête : `/c/<jeton>`, `/api/menu`, `/api/orders`)
+- [ ] Écran du client (hors périmètre pour l'instant, l'API est prête : `/c/<jeton>`, `/api/menu`, `/api/orders` avec `payment` = `cash` ou `mobile_money`)
