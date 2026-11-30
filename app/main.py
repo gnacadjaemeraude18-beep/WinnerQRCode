@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .auth import ROLES, hash_password, new_token, token_hash, verify_password
 from .db import connect, init_db
 
 STATIC = Path(__file__).parent / "static"
@@ -24,13 +26,23 @@ class OrderLine(BaseModel):
     qty: int = Field(ge=1, le=20)
 
 
+class LoginIn(BaseModel):
+    name: str
+    password: str
+
+
+class UserIn(BaseModel):
+    name: str = Field(min_length=2, max_length=40)
+    role: str
+    password: str = Field(min_length=6, max_length=100)
+
+
 class OrderIn(BaseModel):
     lines: list[OrderLine] = Field(min_length=1, max_length=30)
 
 
 def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.getenv("DB_PATH", "winnerqr.db")
-    staff_key = os.getenv("STAFF_KEY", "dev-staff-key")
     pay_secret = os.getenv("PAYMENT_SECRET", "dev-payment-secret")
     dev_mode = os.getenv("ENV", "dev") == "dev"
 
@@ -38,9 +50,89 @@ def create_app(db_path: str | None = None) -> FastAPI:
     init_db(conn)
     app = FastAPI(title="WinnerQRCode")
 
-    def staff(x_staff_key: str = Header(default="")):
-        if not hmac.compare_digest(x_staff_key, staff_key):
-            raise HTTPException(401, "Clé du personnel invalide")
+    # --- Comptes du personnel ----------------------------------------------
+    failures: dict[str, tuple[int, float]] = {}  # nom -> (échecs, bloqué jusqu'à)
+    SESSION_HOURS = 12
+
+    def user_from_cookie(staff_session: str | None = Cookie(default=None)) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token_hash = ? AND u.active = 1 "
+            f"AND s.created_at > datetime('now', '-{SESSION_HOURS} hours')",
+            (token_hash(staff_session or ""),)).fetchone()
+        if not row:
+            raise HTTPException(401, "Connexion requise")
+        return row
+
+    def require(*roles: str):
+        """Le patron a accès à tout ; les autres seulement à leur rôle."""
+        def dep(user: sqlite3.Row = Depends(user_from_cookie)) -> sqlite3.Row:
+            if user["role"] != "patron" and user["role"] not in roles:
+                raise HTTPException(403, "Accès refusé pour votre rôle")
+            return user
+        return dep
+
+    @app.post("/api/login")
+    def login(body: LoginIn, response: Response):
+        count, until = failures.get(body.name, (0, 0.0))
+        if until > time.time():
+            raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
+        user = conn.execute(
+            "SELECT * FROM users WHERE name = ? AND active = 1", (body.name,)).fetchone()
+        if user:
+            ok = verify_password(body.password, user["pw_salt"], user["pw_hash"])
+        else:  # nom inconnu : même temps de calcul, pour ne pas révéler quels noms existent
+            verify_password(body.password, "00" * 16, "00" * 32)
+            ok = False
+        if not ok:
+            count += 1
+            failures[body.name] = (count, time.time() + 300 if count >= 5 else 0.0)
+            raise HTTPException(401, "Nom ou mot de passe incorrect")
+        failures.pop(body.name, None)
+        token, digest = new_token()
+        conn.execute("INSERT INTO sessions(token_hash, user_id) VALUES (?, ?)", (digest, user["id"]))
+        conn.commit()
+        response.set_cookie("staff_session", token, httponly=True, samesite="strict",
+                            max_age=SESSION_HOURS * 3600)
+        return {"name": user["name"], "role": user["role"]}
+
+    @app.post("/api/logout")
+    def logout(response: Response, staff_session: str | None = Cookie(default=None)):
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(staff_session or ""),))
+        conn.commit()
+        response.delete_cookie("staff_session")
+        return {"ok": True}
+
+    @app.get("/api/me")
+    def me(user: sqlite3.Row = Depends(user_from_cookie)):
+        return {"name": user["name"], "role": user["role"]}
+
+    @app.post("/api/users")
+    def create_user(body: UserIn, _: sqlite3.Row = Depends(require())):
+        if body.role not in ROLES:
+            raise HTTPException(400, f"Rôle inconnu (attendu : {', '.join(ROLES)})")
+        salt, digest = hash_password(body.password)
+        try:
+            cur = conn.execute("INSERT INTO users(name, role, pw_salt, pw_hash) VALUES (?,?,?,?)",
+                               (body.name, body.role, salt, digest))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Ce nom existe déjà")
+        conn.commit()
+        return {"id": cur.lastrowid, "name": body.name, "role": body.role}
+
+    @app.get("/api/users")
+    def list_users(_: sqlite3.Row = Depends(require())):
+        rows = conn.execute("SELECT id, name, role, active FROM users ORDER BY name").fetchall()
+        return [dict(r) for r in rows]
+
+    @app.post("/api/users/{user_id}/deactivate")
+    def deactivate_user(user_id: int, me_: sqlite3.Row = Depends(require())):
+        if user_id == me_["id"]:
+            raise HTTPException(400, "Vous ne pouvez pas désactiver votre propre compte")
+        conn.execute("UPDATE users SET active = 0 WHERE id = ?", (user_id,))
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return {"ok": True}
 
     def current_card(token: str | None) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM cards WHERE token = ?", (token or "",)).fetchone()
@@ -99,10 +191,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return dict(row)
 
     # --- Paiement -----------------------------------------------------------
-    def mark_paid(order_id: int, method: str) -> bool:
+    def mark_paid(order_id: int, method: str, cash_by: int | None = None) -> bool:
         cur = conn.execute(
-            "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=? "
-            "WHERE id=? AND status='en_attente_paiement'", (method, order_id))
+            "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=?, "
+            "cash_by=? WHERE id=? AND status='en_attente_paiement'", (method, cash_by, order_id))
         conn.commit()
         return cur.rowcount == 1
 
@@ -125,7 +217,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return {"ok": mark_paid(order_id, "dev")}
 
     # --- Caisse (paiement en espèces) ---------------------------------------
-    @app.get("/api/cashier/pending", dependencies=[Depends(staff)])
+    @app.get("/api/cashier/pending", dependencies=[Depends(require("caissier"))])
     def pending_orders():
         """Commandes pas encore payées : le caissier retrouve celle du client."""
         rows = conn.execute(
@@ -133,15 +225,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "WHERE status='en_attente_paiement' ORDER BY created_at").fetchall()
         return [dict(r) for r in rows]
 
-    @app.post("/api/cashier/{order_id}/cash", dependencies=[Depends(staff)])
-    def pay_cash(order_id: int):
-        """Le caissier a encaissé les espèces : la commande part en cuisine."""
-        if not mark_paid(order_id, "cash"):
+    @app.post("/api/cashier/{order_id}/cash")
+    def pay_cash(order_id: int, user: sqlite3.Row = Depends(require("caissier"))):
+        """Le caissier a encaissé les espèces : la commande part en cuisine. On garde son nom."""
+        if not mark_paid(order_id, "cash", user["id"]):
             raise HTTPException(400, "Commande introuvable ou déjà payée")
         return {"order_id": order_id, "status": "payee"}
 
     # --- Cuisine / personnel -----------------------------------------------
-    @app.get("/api/kitchen", dependencies=[Depends(staff)])
+    @app.get("/api/kitchen", dependencies=[Depends(require("cuisine"))])
     def kitchen():
         """Uniquement les commandes PAYÉES et pas encore servies."""
         orders = conn.execute(
@@ -154,7 +246,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             out.append({**dict(o), "lines": [dict(line) for line in lines]})
         return out
 
-    @app.post("/api/kitchen/{order_id}/next", dependencies=[Depends(staff)])
+    @app.post("/api/kitchen/{order_id}/next", dependencies=[Depends(require("cuisine"))])
     def advance(order_id: int):
         o = conn.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()
         if not o or o["status"] not in KITCHEN_FLOW:
@@ -165,7 +257,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"order_id": order_id, "status": new}
 
     # --- Tableau de bord du patron -----------------------------------------
-    @app.get("/api/dashboard", dependencies=[Depends(staff)])
+    @app.get("/api/dashboard", dependencies=[Depends(require())])
     def dashboard():
         """Chiffres du jour (UTC) : uniquement les commandes payées."""
         paid = "status != 'en_attente_paiement' AND date(paid_at) = date('now')"
@@ -182,7 +274,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "GROUP BY i.name ORDER BY qty DESC LIMIT 5").fetchall()
         pending = conn.execute(
             "SELECT COUNT(*) FROM orders WHERE status='en_attente_paiement'").fetchone()[0]
-        return {"revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
+        cashiers = conn.execute(
+            "SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS total FROM orders o "
+            "JOIN users u ON u.id = o.cash_by WHERE o.payment_method='cash' "
+            "AND date(o.paid_at) = date('now') GROUP BY u.name ORDER BY u.name").fetchall()
+        return {"cash_by_cashier": [dict(r) for r in cashiers], "revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
                 "by_method": {m["payment_method"]: m["t"] for m in methods},
                 "top_items": [dict(r) for r in top]}
 

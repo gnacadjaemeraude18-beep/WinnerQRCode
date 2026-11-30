@@ -17,5 +17,13 @@ async function load() {
     card.append(t);
   }
   main.append(card);
+  const cc = el("div", "card"); cc.append(el("h2", "", "Espèces par caissier"));
+  if (!d.cash_by_cashier.length) cc.append(el("div", "muted", "Aucun encaissement en espèces aujourd'hui"));
+  else {
+    const t = el("table");
+    for (const c of d.cash_by_cashier) { const r = el("tr"); r.append(el("td", "", c.name), el("td", "num", `${c.orders} cmd`), el("td", "num", fcfa(c.total))); t.append(r); }
+    cc.append(t);
+  }
+  main.append(el("div", "", ""), cc);
 }
 poll(load, 10000);

@@ -24,3 +24,5 @@ td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
 .overlay { position:fixed; inset:0; background:var(--bg); display:flex; align-items:center; justify-content:center; padding:20px; }
 .overlay form { display:flex; flex-direction:column; gap:12px; width:min(360px,100%); }
 .overlay input { font:inherit; padding:12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+button.link { background:none; color:var(--info); padding:0 0 0 8px; font-weight:400; text-decoration:underline; }
+main > .card { margin-bottom:16px; }

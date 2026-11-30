@@ -8,6 +8,20 @@ CREATE TABLE IF NOT EXISTS cards (
     number INTEGER PRIMARY KEY,
     token  TEXT NOT NULL UNIQUE
 );
+-- Comptes du personnel : un compte par personne, avec un rôle.
+CREATE TABLE IF NOT EXISTS users (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name    TEXT NOT NULL UNIQUE,
+    role    TEXT NOT NULL CHECK (role IN ('caissier','cuisine','patron')),
+    pw_salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    active  INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS menu_items (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     name      TEXT NOT NULL,
@@ -23,7 +37,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status      TEXT NOT NULL DEFAULT 'en_attente_paiement',
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     paid_at     TEXT,
-    payment_method TEXT               -- mobile_money | cash | dev
+    payment_method TEXT,              -- mobile_money | cash | dev
+    cash_by     INTEGER REFERENCES users(id)  -- caissier qui a encaissé les espèces
 );
 CREATE TABLE IF NOT EXISTS order_items (
     order_id INTEGER NOT NULL REFERENCES orders(id),
