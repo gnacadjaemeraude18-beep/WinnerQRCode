@@ -78,6 +78,11 @@ class FedaPay:
                 return data[key]
         return data
 
+    @staticmethod
+    def key_mode(secret: str) -> str | None:
+        """FedaPay distingue deux comptes séparés : les clés de test commencent par sk_sandbox_, les réelles par sk_live_."""
+        return "sandbox" if secret.startswith("sk_sandbox_") else "live" if secret.startswith("sk_live_") else None
+
     def create_charge(self, secret, *, amount, description, return_url):
         data = self._call("POST", "/transactions", secret, {
             "description": description[:200], "amount": amount, "currency": {"iso": CURRENCY}, "callback_url": return_url})

@@ -1738,3 +1738,22 @@ def test_encryption_key_rotation_is_all_or_nothing(app, fake, tmp_path):
     with pytest.raises(ValueError, match="illisible"):                                             # mauvaise « ancienne » clé : rien ne change
         rotate(app.state.db_path, generate_key(), generate_key())
     assert blob() == before
+
+
+def test_fedapay_sandbox_and_live_keys_cannot_be_mixed_up(app):
+    patron = login(app, "mama", "patron")
+    put = lambda mode, key: patron.put("/api/payments/settings", json={"provider": "fedapay", "mode": mode, "secret_key": key, "enabled": False})
+    sandbox, live = "sk_sandbox_" + "A1b2C3d4E5f6G7h8", "sk_live_" + "Z9y8X7w6V5u4T3s2"
+    r = put("live", sandbox)
+    assert r.status_code == 400 and "TEST" in r.json()["detail"] and "mode « Test »" in r.json()["detail"]
+    r = put("sandbox", live)
+    assert r.status_code == 400 and "RÉELLE" in r.json()["detail"]
+    assert patron.get("/api/payments/settings").json()["configured"] is False                    # rien n'a été enregistré
+    assert put("sandbox", sandbox).status_code == 200 and put("live", live).status_code == 200    # les bonnes combinaisons passent
+    assert put("sandbox", "une-cle-sans-prefixe-connu-0123456789").status_code == 200             # une clé au format inconnu n'est pas bloquée
+
+
+def test_the_fedapay_key_prefix_rule_is_read_correctly():
+    from app.payments import FedaPay
+    assert FedaPay.key_mode("sk_sandbox_abc") == "sandbox" and FedaPay.key_mode("sk_live_abc") == "live"
+    assert FedaPay.key_mode("pk_live_abc") is None and FedaPay.key_mode("") is None

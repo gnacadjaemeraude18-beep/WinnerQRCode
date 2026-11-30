@@ -102,7 +102,7 @@ l'application ne démarre pas. Elle refuse aussi de tourner sur une base plus r�
 L'adaptateur FedaPay est écrit d'après leur documentation publique et vérifié contre des réponses **simulées**.
 Il n'a jamais parlé au vrai service. Faites ceci avec un compte **de test** (sandbox) :
 
-1. Créez un compte FedaPay et récupérez la **clé secrète de test**.
+1. Créez un compte **Sandbox** FedaPay. Chez eux, le test et le réel sont **deux comptes séparés** (pas un interrupteur dans un même compte) : utilisez la page d'inscription Sandbox indiquée dans leur guide de démarrage (docs.fedapay.com). Puis, dans le menu latéral, section « API » : copiez la **clé secrète de test**, qui commence par `sk_sandbox_` (la réelle commence par `sk_live_`). L'application refuse une clé du mauvais monde.
 2. Mettez `MOBILE_MONEY_ENABLED=1` dans `.env` puis redémarrez.
 3. Dans la page **Paiement en ligne** d'un restaurant d'essai : FedaPay, mode **Test**, collez la clé, cochez
    « Proposer le paiement Mobile Money ». L'activation vérifie la clé auprès de FedaPay : si elle échoue, le message

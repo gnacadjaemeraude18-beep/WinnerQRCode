@@ -1035,6 +1035,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         changed = not current or current["provider"] != body.provider or current["mode"] != body.mode
         if body.secret_key is None and (not current or changed):
             raise HTTPException(400, "Indiquez la clé secrète de votre compte de paiement")
+        if body.secret_key:   # une clé de test dans le mode « Réel » (ou l'inverse) : on refuse tout de suite, clairement
+            kind = getattr(app.state.providers[body.provider](body.mode), "key_mode", lambda k: None)(body.secret_key)
+            if kind and kind != body.mode:
+                raise HTTPException(400, "Cette clé est une clé de TEST (sandbox) : choisissez le mode « Test »." if kind == "sandbox"
+                                    else "Cette clé est une clé RÉELLE : choisissez le mode « Réel », ou utilisez la clé de test de votre compte sandbox.")
         secret_enc = box.encrypt(body.secret_key) if body.secret_key else current["secret_enc"]
         hint = body.secret_key[-4:] if body.secret_key else current["key_hint"]
         if body.enabled:   # on n'active jamais une clé qui ne marche pas

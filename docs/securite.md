@@ -49,7 +49,7 @@ Chaque protection ci-dessous est vérifiée par un test automatique (`pytest`), 
 
 - **Le serveur lui-même** : mises à jour du système, pare-feu, accès SSH par clé. Rien ici ne s'en occupe.
 - **Les sauvegardes hors du serveur** et **la garde de `SECRETS_KEY`** (voir `docs/deploiement.md`).
-- **L'adaptateur FedaPay n'a jamais été essayé contre le vrai service** : à valider en sandbox (section 9 du guide).
+- **L'adaptateur FedaPay n'a jamais été essayé contre le vrai service** : à valider en sandbox (section 9 du guide). Une clé de test collée en mode réel (ou l'inverse) est refusée.
 - **Pas de double authentification** pour les comptes patron et propriétaire. Pour la plateforme, c'est le prochain ajout
   à envisager si le nombre de restaurants grandit.
 - **Pas de journal d'activité** des actions du personnel (qui a modifié quel prix, quel compte). Il a été écrit puis
