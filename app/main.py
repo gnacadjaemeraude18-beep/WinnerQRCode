@@ -308,6 +308,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Authentification du personnel -------------------------------------
     failures: dict[tuple, tuple[int, float]] = {}  # (restaurant, nom) -> (échecs, bloqué jusqu'à)
     ip_failures: dict[str, list[float]] = {}        # adresse IP -> heures des échecs récents
+
+    def prune_attempts() -> None:
+        """Ces compteurs vivent en mémoire : sans nettoyage, un attaquant qui invente des noms ou des adresses
+        les ferait grossir sans fin. Au-delà d'un seuil, on oublie ce qui est expiré."""
+        if len(failures) + len(ip_failures) < 2000:
+            return
+        now = time.time()
+        for k in [k for k, (_, until) in failures.items() if until < now]:
+            failures.pop(k, None)
+        for k in [k for k, v in ip_failures.items() if not any(t > now - IP_WINDOW for t in v)]:
+            ip_failures.pop(k, None)
+        for k in [k for k, v in wh_hits.items() if not any(t > now - 60 for t in v)]:
+            wh_hits.pop(k, None)
     IP_WINDOW, IP_MAX_FAILURES = 600, 30            # 30 échecs en 10 minutes, tous comptes confondus
     SESSION_HOURS = 12
 
@@ -367,8 +380,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def login(body: LoginIn, request: Request, response: Response):
         key = (body.restaurant or "", body.name)
         ip = request.client.host if request.client else "inconnue"
+        prune_attempts()
         recent = [t for t in ip_failures.get(ip, []) if t > time.time() - IP_WINDOW]
-        ip_failures[ip] = recent
+        if recent: ip_failures[ip] = recent
+        else: ip_failures.pop(ip, None)
         if len(recent) >= IP_MAX_FAILURES:   # quelqu'un essaie beaucoup de comptes depuis la même adresse
             security_log.warning("connexions bloquées pour l'adresse %s (%d échecs)", ip, len(recent))
             raise HTTPException(429, "Trop d'essais depuis cette adresse. Réessayez dans quelques minutes.")
@@ -1064,6 +1079,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Notification du service de paiement. Elle ne prouve RIEN : elle sert seulement à déclencher la vérification
         auprès du service lui-même. Réponses volontairement uniformes pour ne rien révéler."""
         now = time.time()
+        prune_attempts()
         hits = [t for t in wh_hits.get(slug, []) if t > now - 60]
         if len(hits) >= 60:
             raise HTTPException(429, "Trop de notifications")
