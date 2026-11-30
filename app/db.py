@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS orders (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     card_number INTEGER NOT NULL REFERENCES cards(number),
     device_id   TEXT NOT NULL,        -- téléphone qui a commandé
-    code        TEXT NOT NULL,        -- code affiché sur ce téléphone, demandé à la livraison
     total       INTEGER NOT NULL,
     -- en_attente_paiement -> payee -> en_preparation -> prete -> servie
     status      TEXT NOT NULL DEFAULT 'en_attente_paiement',

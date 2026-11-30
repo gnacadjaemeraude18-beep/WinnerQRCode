@@ -74,21 +74,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
-        code = f"{secrets.randbelow(900) + 100}"  # 3 chiffres, montré sur le téléphone du client
         cur = conn.execute(
-            "INSERT INTO orders(card_number, device_id, code, total) VALUES (?, ?, ?, ?)",
-            (row["number"], sid, code, total))
+            "INSERT INTO orders(card_number, device_id, total) VALUES (?, ?, ?)",
+            (row["number"], sid, total))
         oid = cur.lastrowid
         conn.executemany(
             "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
             [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
         conn.commit()
-        return {"order_id": oid, "code": code, "total": total, "status": "en_attente_paiement"}
+        return {"order_id": oid, "total": total, "status": "en_attente_paiement"}
 
     @app.get("/api/orders/{order_id}")
     def order_status(order_id: int, sid: str | None = Cookie(default=None)):
         row = conn.execute(
-            "SELECT id, code, total, status FROM orders WHERE id=? AND device_id=?",
+            "SELECT id, total, status FROM orders WHERE id=? AND device_id=?",
             (order_id, sid or "")).fetchone()
         if not row:
             raise HTTPException(404, "Commande introuvable")
@@ -125,7 +124,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def kitchen():
         """Uniquement les commandes PAYÉES et pas encore servies."""
         orders = conn.execute(
-            "SELECT id, card_number, code, status, paid_at FROM orders "
+            "SELECT id, card_number, status, paid_at FROM orders "
             "WHERE status IN ('payee','en_preparation','prete') ORDER BY paid_at").fetchall()
         out = []
         for o in orders:

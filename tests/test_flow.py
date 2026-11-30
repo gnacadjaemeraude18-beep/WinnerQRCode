@@ -45,7 +45,6 @@ def test_paid_order_flows_through_kitchen(app):
     assert c.post(f"/api/dev/pay/{oid}").json()["ok"]
     k = c.get("/api/kitchen", headers=STAFF).json()
     assert k[0]["card_number"] == 7 and len(k[0]["lines"]) == 2
-    assert k[0]["code"] == r["code"] and len(r["code"]) == 3  # le serveur peut vérifier le code
     for expected in ("en_preparation", "prete", "servie"):
         assert c.post(f"/api/kitchen/{oid}/next", headers=STAFF).json()["status"] == expected
     assert c.get("/api/kitchen", headers=STAFF).json() == []
