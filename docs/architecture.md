@@ -55,14 +55,19 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 
 | Méthode | Route | Rôle |
 |---|---|---|
-| GET | `/c/{jeton}` | Scan d'une carte : retient la carte et identifie le téléphone |
+| GET | `/c/{jeton}` | Scan d'une carte : retient la carte, identifie le téléphone et **affiche la page du client** |
+| GET | `/api/client/session` | Restaurant, numéro de carte, options (`mobile_money`, `simulation`) |
+| GET | `/api/my-orders` | Les commandes de ce téléphone pour la visite en cours (12 h), avec leurs plats |
+| POST | `/api/orders/{id}/cancel` | Abandonner une commande non payée, avant que le caissier ait pris l'argent |
 | GET | `/api/menu` | Menu du restaurant de la carte |
 | POST | `/api/orders` | Créer une commande (`lines`, `payment` = `cash` ou `mobile_money`) |
-| GET | `/api/orders/{id}` | Suivre sa commande (`status`, `payment`, `cash_received`) |
+| GET | `/api/orders/{id}` | Statut d'une commande (`status`, `payment`, `cash_received`) |
 | POST | `/api/orders/{id}/payment` | Changer de moyen de paiement (avant paiement, avant encaissement) |
 | POST | `/api/orders/{id}/confirm-cash` | Taper le code du caissier : lance la cuisine |
 
-`cash_received` passe à vrai quand le caissier a pris les espèces : c'est le signal pour afficher la zone de saisie du code.
+`cash_received` passe à vrai quand le caissier a pris les espèces : c'est le signal pour afficher la zone de saisie du code. L'écran du client (`app/static/client.*`) interroge `/api/my-orders` toutes les 3 secondes.
+
+**Protections côté client** : 3 commandes non payées au plus par téléphone, 10 commandes par 10 minutes au plus, cookies `HttpOnly` et `Secure` en production, et suppression des commandes jamais payées ni encaissées après `STALE_HOURS`. Le Mobile Money n'est proposé que si `MOBILE_MONEY_ENABLED=1` (par défaut seulement en `dev`) : tant que le vrai paiement n'est pas branché, il est refusé côté serveur et caché côté écran.
 
 **Paiement**
 
@@ -105,6 +110,7 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 - **Pas de paiement, pas de cuisine**, et pas de crédit au caissier avant la saisie du code par le client.
 - **Le caissier ne voit que les clients en espèces.** Le moyen de paiement est choisi par le client à la commande.
 - **Le code n'apparaît qu'après « Encaisser »**, pour garder la trace de qui a pris l'argent.
+- **Écran du client** : une page web (pas d'application), servie par le scan de la carte, mobile d'abord, en français.
 - **Pas de rôle « serveur »** dans cette version : la cuisine marque « servie ».
 - **Pas de journal d'activité** retenu pour l'instant ; l'historique garde le caissier de chaque encaissement.
 - **Caractères du code** : majuscules et chiffres, sans `0`, `O`, `1`, `I`, `L` (le code se lit à voix haute et se recopie).
@@ -115,4 +121,5 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 - **Secret de webhook unique** (`PAYMENT_SECRET`) : à terme, un par restaurant, lié à son compte marchand.
 - **Un seul processus** : les compteurs d'essais de connexion sont en mémoire, SQLite est en mode WAL avec une connexion par fil d'exécution. Au-delà d'un processus, il faudra une base serveur et un stockage partagé pour ces compteurs.
 - Le jour des chiffres est compté avec `TZ_OFFSET_HOURS` (un décalage fixe, sans heure d'été).
+- Le client suit sa commande par interrogations régulières (pas de notification poussée) ; s'il change de navigateur, il perd le lien avec ses commandes en cours.
 - Un encaissement dont le client ne tape jamais le code reste « en attente » : il n'est pas compté, et le patron ne voit qu'un nombre de commandes en attente.

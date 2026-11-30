@@ -20,7 +20,7 @@ from pathlib import Path
 
 import qrcode
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Header, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -31,6 +31,9 @@ STATIC = Path(__file__).parent / "static"
 # Pas de 0/O, 1/I/L : le caissier recopie ce que le client lui montre.
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 MAX_CODE_TRIES = 5
+MAX_PENDING_PER_PHONE = 3     # commandes non payées en même temps, par téléphone
+MAX_ORDERS_PER_10_MIN = 10    # frein contre les envois en rafale
+VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
 PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique")
@@ -100,6 +103,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     pay_secret = os.getenv("PAYMENT_SECRET", "dev-payment-secret")
     dev_mode = os.getenv("ENV", "dev") == "dev"
     # « Le jour » se compte en heure locale (Bénin = UTC+1). Les dates sont stockées en UTC.
+    stale_hours = int(os.getenv("STALE_HOURS", "6"))  # une commande jamais payée disparaît après ce délai
+    # Mobile Money réel pas encore branché : proposé au client seulement en test, ou si on l'active explicitement.
+    mobile_money = os.getenv("MOBILE_MONEY_ENABLED", "1" if dev_mode else "0") == "1"
     tz = int(os.getenv("TZ_OFFSET_HOURS", "1"))
     local_day = f"date(paid_at, '{tz:+d} hours')"
     local_day_o = f"date(o.paid_at, '{tz:+d} hours')"
@@ -108,6 +114,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     conn = connect(db_path)
     init_db(conn)
     app = FastAPI(title="WinnerQRCode")
+    app.state.db_path = db_path
 
     @contextmanager
     def tx():
@@ -326,17 +333,70 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(403, "Ce restaurant n'est pas disponible")
         return row
 
-    @app.get("/c/{token}")
-    def scan(token: str, response: Response, sid: str | None = Cookie(default=None)):
-        """Scan du QR : retient la carte et identifie ce téléphone. Aucun verrou."""
-        card = current_card(token) if conn.execute(
-            "SELECT 1 FROM cards WHERE token = ?", (token,)).fetchone() else None
+    def message_page(title: str, text: str, status: int) -> HTMLResponse:
+        html = ('<!doctype html><html lang="fr"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1"><title>' + title + '</title>'
+                '<style>body{font:18px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;'
+                'margin:0;padding:24px;text-align:center;color:#17202b;background:#f4f6f8}'
+                'main{max-width:22rem}h1{font-size:1.4rem}</style></head><body><main><h1>' + title +
+                '</h1><p>' + text + '</p></main></body></html>')
+        return HTMLResponse(html, status_code=status, headers={"Cache-Control": "no-store"})
+
+    @app.get("/c/{token}", response_class=HTMLResponse)
+    def scan(token: str, sid: str | None = Cookie(default=None)):
+        """Scan du QR : retient la carte, identifie le téléphone, et affiche la page du client. Aucun verrou."""
+        card = conn.execute(
+            "SELECT c.number, r.active FROM cards c JOIN restaurants r ON r.id = c.restaurant_id "
+            "WHERE c.token = ?", (token,)).fetchone()
         if not card:
-            raise HTTPException(404, "QR code inconnu")
-        response.set_cookie("sid", sid or secrets.token_urlsafe(24), httponly=True, samesite="lax")
-        response.set_cookie("card", token, httponly=True, samesite="lax")
-        name = conn.execute("SELECT name FROM restaurants WHERE id = ?", (card["restaurant_id"],)).fetchone()[0]
-        return {"restaurant": name, "card": card["number"]}
+            return message_page("QR code inconnu", "Ce QR code n'est pas reconnu. Demandez de l'aide au personnel.", 404)
+        if not card["active"]:
+            return message_page("Restaurant indisponible", "Ce restaurant n'accepte pas de commandes pour le moment.", 403)
+        resp = FileResponse(STATIC / "client.html", headers={"Cache-Control": "no-store"})
+        # Cookies « secure » dès la production (HTTPS) ; jamais lisibles par le JavaScript de la page.
+        resp.set_cookie("sid", sid or secrets.token_urlsafe(24), httponly=True, samesite="lax",
+                        secure=not dev_mode, max_age=VISIT_HOURS * 3600 * 2)
+        resp.set_cookie("card", token, httponly=True, samesite="lax", secure=not dev_mode,
+                        max_age=VISIT_HOURS * 3600 * 2)
+        return resp
+
+    def purge_stale() -> None:
+        """Supprime les commandes jamais payées et jamais encaissées au bout de STALE_HOURS.
+        Aucun argent en jeu : rien n'a été pris. Appelé quand on lit les listes concernées."""
+        old = f"-{stale_hours} hours"
+        cond = ("status = 'en_attente_paiement' AND cash_received_by IS NULL "
+                "AND created_at < datetime('now', ?)")
+        with tx():
+            conn.execute(f"DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE {cond})", (old,))
+            conn.execute(f"DELETE FROM orders WHERE {cond}", (old,))
+
+    @app.get("/api/client/session")
+    def client_session(card: str | None = Cookie(default=None)):
+        """Infos affichées en haut de la page du client."""
+        c = current_card(card)
+        name = conn.execute("SELECT name FROM restaurants WHERE id = ?", (c["restaurant_id"],)).fetchone()[0]
+        return {"restaurant": name, "card": c["number"], "mobile_money": mobile_money,
+                "simulation": dev_mode}  # simulation : l'écran propose un faux paiement de test
+
+    @app.get("/api/my-orders")
+    def my_orders(sid: str | None = Cookie(default=None)):
+        """Les commandes de CE téléphone pour la visite en cours, la plus récente d'abord."""
+        purge_stale()
+        rows = conn.execute(
+            "SELECT id, card_number, total, status, pay_choice AS payment, created_at, paid_at, "
+            "(cash_received_by IS NOT NULL) AS cash_received FROM orders "
+            "WHERE device_id = ? AND created_at > datetime('now', ?) ORDER BY id DESC",
+            (sid or "", f"-{VISIT_HOURS} hours")).fetchall()
+        out = []
+        for r in rows:
+            o = dict(r)
+            pending = o["status"] == "en_attente_paiement"
+            o["cash_received"] = bool(o["cash_received"]) and pending
+            o["can_cancel"] = pending and not o["cash_received"]  # avant que le caissier ait pris l'argent
+            o["lines"] = [dict(x) for x in conn.execute(
+                "SELECT name, price, qty FROM order_items WHERE order_id = ?", (o["id"],)).fetchall()]
+            out.append(o)
+        return out
 
     @app.get("/api/menu")
     def menu(card: str | None = Cookie(default=None)):
@@ -352,6 +412,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not sid:
             raise HTTPException(401, "Scannez le QR code de votre carte")
         c = current_card(card)
+        if body.payment == "mobile_money" and not mobile_money:
+            raise HTTPException(400, "Le paiement Mobile Money n'est pas encore disponible : payez en espèces à la caisse")
+        purge_stale()
+        waiting = conn.execute("SELECT COUNT(*) FROM orders WHERE device_id = ? AND status = 'en_attente_paiement'",
+                               (sid,)).fetchone()[0]
+        if waiting >= MAX_PENDING_PER_PHONE:
+            raise HTTPException(429, f"Vous avez déjà {waiting} commandes à payer. Payez-les ou annulez-en une.")
+        recent = conn.execute("SELECT COUNT(*) FROM orders WHERE device_id = ? AND created_at > datetime('now', '-10 minutes')",
+                              (sid,)).fetchone()[0]
+        if recent >= MAX_ORDERS_PER_10_MIN:
+            raise HTTPException(429, "Trop de commandes en peu de temps. Patientez quelques minutes.")
         items, total = [], 0
         for line in body.lines:
             it = conn.execute(
@@ -387,6 +458,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def change_payment_choice(order_id: int, body: PaymentChoiceIn, sid: str | None = Cookie(default=None)):
         """Le client change d'avis tant qu'il n'a pas payé (ex. le réseau Mobile Money ne répond pas).
         Impossible une fois que le caissier a pris les espèces."""
+        if body.payment == "mobile_money" and not mobile_money:
+            raise HTTPException(400, "Le paiement Mobile Money n'est pas encore disponible")
         with tx():
             cur = conn.execute("UPDATE orders SET pay_choice = ? WHERE id = ? AND device_id = ? "
                                "AND status = 'en_attente_paiement' AND cash_received_by IS NULL",
@@ -394,6 +467,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if cur.rowcount != 1:
             raise HTTPException(404, "Commande introuvable, déjà payée ou déjà encaissée")
         return {"order_id": order_id, "payment": body.payment}
+
+    @app.post("/api/orders/{order_id}/cancel")
+    def cancel_order(order_id: int, sid: str | None = Cookie(default=None)):
+        """Le client abandonne une commande non payée, tant que le caissier n'a pas pris l'argent."""
+        with tx():
+            ok = conn.execute("SELECT 1 FROM orders WHERE id = ? AND device_id = ? AND status = 'en_attente_paiement' "
+                              "AND cash_received_by IS NULL", (order_id, sid or "")).fetchone()
+            if ok:
+                conn.execute("DELETE FROM order_items WHERE order_id = ?", (order_id,))
+                conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+        if not ok:
+            raise HTTPException(400, "Impossible d'annuler : commande introuvable, déjà encaissée ou déjà payée")
+        return {"order_id": order_id, "cancelled": True}
 
     @app.post("/api/orders/{order_id}/confirm-cash")
     def confirm_cash(order_id: int, body: CodeIn, sid: str | None = Cookie(default=None)):
@@ -453,6 +539,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def pending_orders(user: sqlite3.Row = Depends(require("caissier"))):
         """Clients qui ont choisi les espèces et ne sont pas encore passés en cuisine. Le code n'apparaît
         qu'une fois les espèces encaissées : c'est le caissier qui le communique au client."""
+        purge_stale()
         rows = conn.execute(
             "SELECT o.id, o.card_number, o.total, o.created_at, o.cash_received_at, o.cash_code AS code, "
             "u.name AS received_by, (o.cash_received_by = ?) AS mine "

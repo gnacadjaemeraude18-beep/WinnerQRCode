@@ -596,3 +596,131 @@ def test_undo_is_impossible_once_the_order_went_to_the_kitchen_and_patron_can_un
     assert awa.post(f"/api/cashier/{oid}/undo-receive").status_code == 400             # trop tard : déjà en cuisine
     assert len(chef.get("/api/kitchen").json()) == 1                                   # et la cuisine n'a rien perdu
     assert login(app, "bobo", "awa").post(f"/api/cashier/{oid}/undo-receive").status_code == 404   # un autre restaurant : rien
+
+
+# --- Côté client : page, mes commandes, annulation, limites, expiration ------------------------------
+
+def test_scanning_opens_the_client_page_and_sets_cookies(app):
+    c = web(app)
+    r = c.get("/c/tok-mama")
+    assert r.status_code == 200 and "text/html" in r.headers["content-type"] and "client.js" in r.text
+    assert r.headers["cache-control"] == "no-store"
+    assert "sid" in c.cookies and "card" in c.cookies
+    sid = c.cookies["sid"]
+    c.get("/c/tok-mama")
+    assert c.cookies["sid"] == sid                                      # le même téléphone garde son identité
+    bad = web(app).get("/c/inconnu")
+    assert bad.status_code == 404 and "text/html" in bad.headers["content-type"] and "QR code inconnu" in bad.text
+
+
+def test_client_session_gives_restaurant_card_and_options(app):
+    c = web(app)
+    assert c.get("/api/client/session").status_code == 401
+    c.get("/c/tok-bobo")
+    assert c.get("/api/client/session").json() == {"restaurant": "Bobo", "card": 7, "mobile_money": True, "simulation": True}
+
+
+def test_my_orders_lists_only_this_phones_orders_with_their_lines(app):
+    a, b, awa = web(app), web(app), login(app, "mama", "awa")
+    oa = order(a, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}, {"item_id": 4, "qty": 1}]})
+    ob = order(b, "tok-mama", pay="mobile_money")
+    mine = a.get("/api/my-orders").json()
+    assert [o["id"] for o in mine] == [oa] and b.get("/api/my-orders").json()[0]["id"] == ob   # jamais celles d'un autre
+    o = mine[0]
+    assert o["total"] == 7500 and o["card_number"] == 7 and o["payment"] == "cash"
+    assert [(l["name"], l["qty"], l["price"]) for l in o["lines"]] == [("Poulet braisé", 2, 3500), ("Jus de bissap", 1, 500)]
+    assert (o["cash_received"], o["can_cancel"]) == (False, True)
+    awa.post(f"/api/cashier/{oa}/receive")
+    o = a.get("/api/my-orders").json()[0]
+    assert (o["cash_received"], o["can_cancel"]) == (True, False)       # la saisie du code s'active, l'annulation se ferme
+    assert web(app).get("/api/my-orders").json() == []                  # un téléphone sans commande : liste vide
+
+
+def test_my_orders_only_shows_the_current_visit(app):
+    from app.db import connect
+    c = web(app)
+    oid = order(c, "tok-mama")
+    db = connect(app.state.db_path)
+    db.execute("UPDATE orders SET created_at = datetime('now', '-13 hours') WHERE id = ?", (oid,)); db.commit()
+    assert c.get("/api/my-orders").json() == []
+
+
+def test_client_can_cancel_until_the_cashier_has_the_money(app):
+    awa, c, other = login(app, "mama", "awa"), web(app), web(app)
+    oid = order(c, "tok-mama")
+    other.get("/c/tok-mama")
+    assert other.post(f"/api/orders/{oid}/cancel").status_code == 400                # pas la commande d'un autre
+    assert c.post(f"/api/orders/{oid}/cancel").json()["cancelled"] is True
+    assert c.get("/api/my-orders").json() == [] and awa.get("/api/cashier/pending").json() == []
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400                    # déjà partie
+    kept = order(c, "tok-mama")
+    code = awa.post(f"/api/cashier/{kept}/receive").json()["code"]
+    r = c.post(f"/api/orders/{kept}/cancel")                                          # l'argent est pris : plus d'annulation
+    assert r.status_code == 400 and "déjà encaissée" in r.json()["detail"]
+    assert c.post(f"/api/orders/{kept}/confirm-cash", json={"code": code}).status_code == 200
+    assert c.post(f"/api/orders/{kept}/cancel").status_code == 400                    # ni une commande payée
+
+
+def test_a_phone_cannot_pile_up_unpaid_orders_and_cancelling_frees_the_slot(app):
+    c = web(app)
+    ids = [order(c, "tok-mama") for _ in range(3)]
+    r = c.post("/api/orders", json=ONE)
+    assert r.status_code == 429 and "3 commandes à payer" in r.json()["detail"]
+    c.post(f"/api/orders/{ids[0]}/cancel")
+    assert c.post("/api/orders", json=ONE).status_code == 200
+    other = web(app)
+    assert order(other, "tok-mama")                                                   # le plafond est par téléphone
+
+
+def test_orders_in_a_burst_are_slowed_down(app):
+    c = web(app)
+    c.get("/c/tok-mama")
+    for _ in range(10):                                                               # payées : le plafond des impayées ne joue pas
+        oid = c.post("/api/orders", json=ONE).json()["order_id"]
+        c.post(f"/api/dev/pay/{oid}")
+    r = c.post("/api/orders", json=ONE)
+    assert r.status_code == 429 and "Patientez" in r.json()["detail"]
+
+
+def test_orders_never_paid_disappear_but_money_already_taken_is_kept(app):
+    from app.db import connect
+    awa, c = login(app, "mama", "awa"), web(app)
+    lost, taken = order(c, "tok-mama"), order(c, "tok-mama")
+    awa.post(f"/api/cashier/{taken}/receive")
+    db = connect(app.state.db_path)
+    db.execute("UPDATE orders SET created_at = datetime('now', '-7 hours') WHERE id IN (?, ?)", (lost, taken)); db.commit()
+    assert [o["id"] for o in awa.get("/api/cashier/pending").json()] == [taken]       # l'abandonnée a disparu, l'encaissée reste
+    assert db.execute("SELECT COUNT(*) FROM order_items WHERE order_id = ?", (lost,)).fetchone()[0] == 0
+    assert [o["id"] for o in c.get("/api/my-orders").json()] == [taken]
+
+
+def _fresh_app(tmp_path, monkeypatch, **env):
+    from app.db import connect
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    app = create_app(str(tmp_path / "x.db"))
+    db = connect(app.state.db_path)
+    db.execute("INSERT INTO restaurants(id, slug, name) VALUES (1,'mama','Mama')")
+    db.execute("INSERT INTO cards(restaurant_id, number, token) VALUES (1,7,'tok')")
+    db.execute("INSERT INTO menu_items(restaurant_id, name, price) VALUES (1,'Poulet',3500)")
+    db.commit()
+    return app
+
+
+def test_mobile_money_is_not_offered_until_it_is_really_connected(tmp_path, monkeypatch):
+    app = _fresh_app(tmp_path, monkeypatch, ENV="prod")                               # en production : pas de Mobile Money simulé
+    c = TestClient(app, base_url="https://testserver")                                # (les cookies Secure ne circulent qu'en HTTPS)
+    c.get("/c/tok")
+    assert c.get("/api/client/session").json()["mobile_money"] is False
+    assert c.get("/api/client/session").json()["simulation"] is False
+    r = c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "mobile_money"})
+    assert r.status_code == 400 and "pas encore disponible" in r.json()["detail"]
+    oid = c.post("/api/orders", json={"lines": [{"item_id": 1, "qty": 1}], "payment": "cash"}).json()["order_id"]
+    assert c.post(f"/api/orders/{oid}/payment", json={"payment": "mobile_money"}).status_code == 400
+    assert c.post(f"/api/dev/pay/{oid}").status_code == 404                           # la route de test n'existe pas en production
+
+
+def test_cookies_are_secure_in_production(tmp_path, monkeypatch):
+    app = _fresh_app(tmp_path, monkeypatch, ENV="prod")
+    headers = web(app).get("/c/tok").headers.get_list("set-cookie")
+    assert len(headers) == 2 and all("Secure" in h and "HttpOnly" in h for h in headers)

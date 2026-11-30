@@ -44,7 +44,7 @@ Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` 
 | **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, `menu`, `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
 | **Caissier** (plusieurs possibles) | `/r/<restaurant>/caisse` | Voit **seulement** les clients qui paient en espèces. Encaisse, donne le code, peut annuler un clic par erreur (lui ou le patron) tant que le client n'a pas tapé son code. |
 | **Cuisine** | `/r/<restaurant>/cuisine` | Voit les commandes payées, les fait avancer : commencer, prête, servie. |
-| **Client** (sans compte) | aucune page fournie | Scanne sa carte, commande, paie, tape son code. L'API est prête, l'écran reste à construire. |
+| **Client** (sans compte) | `/c/<jeton>` (le QR de sa carte) | Voit le menu, commande, choisit son paiement, tape son code, suit sa commande. Rien à installer, aucun compte. |
 
 Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus recevoir de commandes, sans toucher aux autres.
 
@@ -54,7 +54,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 42 tests
+pytest                                           # 52 tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -69,7 +69,9 @@ pytest                                           # 42 tests
 | `BASE_URL` | Adresse publique inscrite dans les QR codes | adresse de la requête |
 | `PAYMENT_SECRET` | Secret de signature du webhook de paiement | `dev-payment-secret` (**à changer**) |
 | `TZ_OFFSET_HOURS` | Décalage horaire pour « le jour » (Bénin = UTC+1) | `1` |
-| `ENV` | `dev` active la route de paiement simulé ; **mettre `prod` en production** | `dev` |
+| `ENV` | `dev` active la route de paiement simulé ; **mettre `prod` en production** (cookies sécurisés, Mobile Money simulé retiré) | `dev` |
+| `MOBILE_MONEY_ENABLED` | `1` propose Mobile Money au client (à activer quand le vrai paiement est branché) | `1` en `dev`, `0` sinon |
+| `STALE_HOURS` | Délai après lequel une commande jamais payée et jamais encaissée disparaît | `6` |
 
 ## Sécurité en bref
 
@@ -81,14 +83,13 @@ pytest                                           # 42 tests
 
 ## État du projet
 
-**Fait et testé (42 tests)** : multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé (52 tests)** : écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
 - [ ] Paiement Mobile Money réel via un agrégateur (au Bénin : MTN, Moov, Celtiis), avec un compte marchand et un secret de webhook **par restaurant**. Pour l'instant, le paiement est simulé en mode `dev`.
 - [ ] Hébergement : HTTPS, sauvegardes de la base, nom de domaine.
 - [ ] Migration de la base (aujourd'hui, un changement de schéma oblige à repartir d'une base neuve).
 - [ ] Abonnement et facturation des restaurants.
-- [ ] Écran du client.
 
 ## Pour aller plus loin
 
@@ -101,11 +102,11 @@ app/
   main.py        API, règles métier, isolation par restaurant
   db.py          schéma SQLite (une connexion par thread)
   auth.py        mots de passe et jetons de session
-  static/        pages du personnel (HTML + JavaScript, sans dépendance)
+  static/        écran du client et pages du personnel (HTML + JavaScript, sans dépendance)
 tools/
   create_admin.py   crée le compte administrateur de la plateforme
 tests/
-  test_flow.py      42 tests : parcours, rôles, isolation, concurrence
+  test_flow.py      52 tests : parcours, rôles, isolation, concurrence, côté client
 docs/
   architecture.md   documentation technique
 ```
