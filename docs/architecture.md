@@ -82,12 +82,16 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 | GET | `/media/logo/{slug}`, `/media/dish/{id}` | Images publiques (non sensibles), versionnées donc mises en cache |
 | GET | `/api/client/menu` | Menu du client, groupé par catégories dans l'ordre du patron |
 
-**Paiement**
+**Paiement en ligne**
 
 | Méthode | Route | Rôle |
 |---|---|---|
-| POST | `/api/payments/webhook` | Confirmation de l'opérateur (en-tête `X-Signature`) |
-| POST | `/api/dev/pay/{id}` | Paiement simulé, **seulement** si `ENV=dev` |
+| POST | `/api/orders/{id}/pay-mobile` | Client : démarre le paiement, renvoie la page de paiement du service |
+| POST | `/api/payments/webhook/{restaurant}` | Notification du service : **simple déclencheur** de vérification, jamais une preuve |
+| GET, PUT, DELETE | `/api/payments/settings` | Patron : relier son compte de paiement (clé chiffrée, jamais renvoyée) |
+| POST | `/api/payments/settings/test` | Patron : vérifier que la clé est acceptée |
+| POST | `/api/dev/pay/{id}`, `/api/payments/webhook` | Paiement et notification **simulés**, seulement si `ENV=dev` |
+| GET | `/healthz` | Contrôle de santé pour l'hébergeur |
 
 **Session**: `POST /api/login` (restaurant, nom, mot de passe), `POST /api/logout`, `GET /api/me`.
 
@@ -123,6 +127,29 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 - **Le thème est calculé côté serveur** (`app/theme.py`), clair et sombre, à partir de cette seule couleur : la teinte est gardée, la luminosité est ajustée jusqu'à ce que la couleur soit lisible sur le fond de la page, sur le fond teinté des pastilles, et avec le texte des boutons. Contraste minimum visé : 4,7 pour 4,5 exigé (WCAG AA), vérifié par un test sur des milliers de couleurs, du jaune pâle au noir. Un jaune clair devient un jaune foncé en thème clair, et reste vif en thème sombre.
 - **Les images ne sont jamais conservées telles quelles** (`app/images.py`) : relues, vérifiées, redimensionnées (logo 512 px, photo 900 px) et ré-encodées. Cela supprime les métadonnées (position GPS…) et neutralise les fichiers piégés. Seuls PNG, JPEG et WebP sont acceptés (pas de SVG : il peut contenir du code), 5 Mo au plus, et une image « bombe » (énorme une fois ouverte) est refusée.
 - **Mode de service** : `table` (« on vous l'apporte ») ou `comptoir` (« venez la récupérer »), pour un restaurant comme pour un fast food. Seul le message au client change.
+
+## Paiement en ligne
+
+Principe : **on ne croit jamais une notification ni le navigateur**. Pour savoir si une commande est payée, le serveur
+interroge lui-même le service de paiement avec la clé secrète du restaurant, puis vérifie la transaction, le montant et
+la devise (`app/payments.py`, `reconcile` dans `app/main.py`).
+
+1. Le client choisit Mobile Money ; `pay-mobile` crée une transaction chez le service et renvoie sa page de paiement.
+2. Une ligne `payments` garde la référence, le montant attendu et l'état (`created`, `paid`, `failed`, `paid_orphan`).
+3. Deux déclencheurs de vérification : la notification (propre à chaque restaurant) et le suivi de la commande par le client
+   (toutes les 3 à 4 secondes), qui rattrape une notification perdue.
+4. Commande réglée **seulement** si le service dit « payé » ET montant et devise correspondent ET la commande est encore en attente.
+5. Sinon `paid_orphan` : argent reçu mais non rapproché (autre montant, commande déjà réglée en espèces). Signalé dans les
+   journaux, jamais ignoré, jamais compté deux fois.
+
+Les services sont des adaptateurs (`FedaPay` aujourd'hui) derrière une même interface : en ajouter un ne touche pas au reste.
+Les clés de paiement sont chiffrées en base (`app/secrets_box.py`) avec `SECRETS_KEY`, qui n'est pas en base.
+
+## Migrations de la base
+
+`schema_migrations` garde les versions appliquées. La version 1 est le schéma actuel. Tout changement futur s'écrit comme une
+migration numérotée (`MIGRATIONS` dans `app/db.py`), appliquée une fois, **dans une transaction**, après une copie de
+sécurité. L'application refuse de démarrer sur une base plus récente qu'elle, ou sur une base d'une ancienne version de développement.
 
 ## Décisions de conception
 

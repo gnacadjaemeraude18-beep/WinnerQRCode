@@ -31,7 +31,8 @@ from .payments import CURRENCY, FedaPay, PaymentError
 from .secrets_box import SecretsBox, generate_key
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
 from .auth import check_password, hash_password, new_token, token_hash, verify_password
-from .db import DEMO_MENU, connect, init_db
+from . import __version__
+from .db import DEMO_MENU, connect, init_db, schema_version
 
 STATIC = Path(__file__).parent / "static"
 # Pas de 0/O, 1/I/L : le caissier recopie ce que le client lui montre.
@@ -43,6 +44,11 @@ VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
 STAFF_ROLES = ("caissier", "cuisine", "patron")
 security_log = logging.getLogger("winnerqr.security")
+if not security_log.handlers:   # événements de sécurité et de paiement, sur la sortie standard (lue par l'hébergeur)
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s : %(message)s"))
+    security_log.addHandler(_h)
+    security_log.setLevel(logging.INFO)
 PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique", "restaurant", "paiement")
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
@@ -1226,7 +1232,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS total FROM orders o "
             "JOIN users u ON u.id = o.cash_by WHERE o.restaurant_id = ? AND o.payment_method='cash' "
             f"AND {local_day_o} = {today} GROUP BY u.name ORDER BY u.name", (rid,)).fetchall()
-        return {"revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
+        waiting = conn.execute(
+            "SELECT o.card_number, o.total, o.cash_received_at, u.name AS cashier FROM orders o "
+            "JOIN users u ON u.id = o.cash_received_by WHERE o.restaurant_id = ? AND o.status = 'en_attente_paiement' "
+            "ORDER BY o.cash_received_at", (rid,)).fetchall()
+        return {"awaiting_code": [dict(r) for r in waiting],   # espèces prises, mais le client n'a pas encore tapé son code
+                "revenue": tot["revenue"], "orders": tot["orders"], "pending": pending,
                 "cash_by_cashier": [dict(r) for r in cashiers],
                 "by_method": {m["payment_method"]: m["t"] for m in methods},
                 "top_items": [dict(r) for r in top]}
@@ -1484,6 +1495,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
                          (me_["id"], token_hash(staff_session or "")))
         return {"ok": True}
+
+    @app.get("/healthz")
+    def healthz():
+        """Contrôle de santé pour l'hébergeur. Ne révèle rien de sensible."""
+        try:
+            conn.execute("SELECT 1").fetchone()
+            return {"status": "ok", "version": __version__, "schema": schema_version(conn)}
+        except Exception:
+            security_log.exception("contrôle de santé : base inaccessible")
+            return JSONResponse({"status": "erreur"}, status_code=503)
 
     # --- Pages web ------------------------------------------------------------
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

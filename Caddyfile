@@ -1,0 +1,5 @@
+# Remplacer par votre nom de domaine (le DNS doit déjà pointer vers ce serveur).
+commande.exemple.com {
+	encode gzip
+	reverse_proxy app:8000
+}

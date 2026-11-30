@@ -1,0 +1,59 @@
+# Sécurité
+
+Ce qui protège le système, face à quelles menaces, et ce qui reste à votre charge.
+Chaque protection ci-dessous est vérifiée par un test automatique (`pytest`), sauf mention contraire.
+
+## Les données de chaque restaurant sont isolées
+
+| Menace | Protection |
+|---|---|
+| Un restaurant lit ou modifie les données d'un autre | Le restaurant vient toujours de la **session** ou de la **carte scannée**, jamais d'un identifiant envoyé par le navigateur ; chaque requête sur une donnée précise filtre aussi par restaurant |
+| Le propriétaire de la plateforme voit l'argent des restaurants | Il voit l'**activité** (nombres, dates), jamais les commandes ni les montants |
+| Un restaurant suspendu continue de travailler | Ses sessions sont coupées et ses clients bloqués immédiatement |
+
+## Comptes et accès
+
+| Menace | Protection |
+|---|---|
+| Mot de passe deviné | 8 caractères minimum, mots de passe courants refusés, stockage haché (scrypt), blocage après 5 échecs sur un compte et 30 en 10 minutes depuis une même adresse |
+| Session volée | Cookie `HttpOnly`, `Secure` (HTTPS), `SameSite=Strict` pour le personnel ; session de 12 h ; coupée au changement de mot de passe ou à la désactivation |
+| Employé qui part | Désactivation immédiate, historique de ses encaissements conservé |
+| Mot de passe de patron oublié | Réinitialisé par le propriétaire de la plateforme, jamais lu par lui |
+
+## Attaques sur le site
+
+| Menace | Protection |
+|---|---|
+| Un autre site déclenche des actions à la place de l'utilisateur (CSRF) | Toute requête qui modifie une donnée est refusée si son origine n'est pas notre propre site |
+| Injection de code dans les pages (XSS) | Contenu Politique de sécurité strict (aucun script en ligne), données affichées uniquement comme du texte, test qui interdit les écritures dangereuses dans le code des pages |
+| Intégration du site dans une page piégée | `X-Frame-Options: DENY`, `frame-ancestors 'none'` |
+| Fichier piégé envoyé comme logo ou photo | L'image est relue, redimensionnée et ré-encodée ; seuls PNG, JPEG, WebP ; 5 Mo ; images « bombes » refusées ; pas de SVG |
+| Requêtes géantes | Taille limitée (100 Ko pour les données, 6 Mo pour les images) |
+| Informations révélées par une erreur | Les erreurs internes renvoient un message générique ; documentation de l'API masquée en production |
+| Mauvaise configuration en production | L'application refuse de démarrer sans adresse `https` ni clé de chiffrement |
+
+## Argent
+
+| Menace | Protection |
+|---|---|
+| Fausse confirmation de paiement | Le serveur **interroge lui-même** le service de paiement avec la clé du restaurant ; une notification ne prouve rien |
+| Montant ou devise différents | La commande n'est **pas** réglée ; le paiement est marqué « à rapprocher » et signalé dans les journaux |
+| Paiement reçu pour une commande déjà réglée | Marqué « à rembourser », jamais ignoré, jamais compté deux fois |
+| Rejeu d'une notification | Sans effet : le règlement est idempotent |
+| Vol de la base de données | Les clés de paiement y sont **chiffrées** ; la clé de chiffrement est hors de la base |
+| Caissier qui valide sans argent | Le client doit taper le code que le caissier lui donne ; l'encaissement n'est crédité qu'à cette saisie ; chaque encaissement porte le nom du caissier |
+| Devinette du code d'encaissement | 5 essais par commande, puis nouveau code ; unique parmi les commandes en attente |
+| L'argent passe par la plateforme | **Non** : il va directement sur le compte de paiement de chaque restaurant |
+
+## Ce qui reste à votre charge, et ce qui n'est pas couvert
+
+- **Le serveur lui-même** : mises à jour du système, pare-feu, accès SSH par clé. Rien ici ne s'en occupe.
+- **Les sauvegardes hors du serveur** et **la garde de `SECRETS_KEY`** (voir `docs/deploiement.md`).
+- **L'adaptateur FedaPay n'a jamais été essayé contre le vrai service** : à valider en sandbox (section 9 du guide).
+- **Pas de double authentification** pour les comptes patron et propriétaire. Pour la plateforme, c'est le prochain ajout
+  à envisager si le nombre de restaurants grandit.
+- **Pas de journal d'activité** des actions du personnel (qui a modifié quel prix, quel compte). Il a été écrit puis
+  mis de côté sur décision ; l'historique conserve le caissier de chaque encaissement.
+- **Pas de test d'intrusion par un tiers.** Les protections ci-dessus sont vérifiées par les tests du projet, pas par un
+  audit indépendant. Avant de manipuler beaucoup d'argent, un audit externe est recommandé.
+- **Conformité** : règles sur les données personnelles et sur l'encaissement dans votre pays, à vérifier de votre côté.

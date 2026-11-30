@@ -3,6 +3,14 @@ async function load() {
   const main = document.getElementById("main");
   document.getElementById("info").textContent = "aujourd'hui";
   main.replaceChildren();
+  if (d.awaiting_code && d.awaiting_code.length) {   // espèces prises, code pas encore tapé : à surveiller
+    const w = el("div", "card"); w.style.cssText = "border-color:var(--wait);margin-bottom:16px";
+    w.append(el("h2", "", "Espèces prises, code pas encore tapé"));
+    w.append(el("div", "muted small", "Le caissier a encaissé, mais le client n'a pas encore validé son code : la commande n'est pas en cuisine et n'est pas comptée."));
+    const t = el("table");
+    for (const x of d.awaiting_code) { const r = el("tr"); r.append(el("td", "", `Carte ${x.card_number}`), el("td", "", x.cashier), el("td", "num", fcfa(x.total)), el("td", "muted", x.cash_received_at ? `depuis ${minutesSince(x.cash_received_at)} min` : "")); t.append(r); }
+    w.append(t); main.append(w);
+  }
   const kpis = el("div", "kpis");
   const k = (label, value) => { const c = el("div", "card kpi"); c.append(el("span", "muted", label), el("b", "", value)); kpis.append(c); };
   k("Chiffre du jour", fcfa(d.revenue)); k("Commandes payées", String(d.orders));

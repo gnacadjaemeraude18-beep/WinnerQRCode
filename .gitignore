@@ -1,6 +1,6 @@
-__pycache__/
-*.pyc
 *.db
+*.pyc
 .env
-qr_out/
 .pytest_cache/
+__pycache__/
+qr_out/

@@ -1,0 +1,24 @@
+# HTTPS automatique avec Caddy (certificat gratuit renouvelé tout seul) devant l'application.
+# Non testé dans l'environnement de développement : voir docs/deploiement.md.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env                 # jamais dans le dépôt : copier .env.example en .env et le remplir
+    volumes:
+      - data:/data
+    expose:
+      - "8000"                     # accessible seulement depuis Caddy, pas depuis internet
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+volumes:
+  data:
+  caddy_data:

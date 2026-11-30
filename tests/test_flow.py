@@ -1565,3 +1565,176 @@ def test_fedapay_adapter_reads_statuses_and_errors_safely():
 
 def test_payment_page_is_served(app):
     assert web(app).get("/r/mama/paiement").status_code == 200
+
+
+# --- Mise en ligne : migrations, sauvegardes, contrôle de santé, fichiers de déploiement -----------------
+
+def test_a_new_database_starts_at_version_1_and_reopening_changes_nothing(tmp_path):
+    from app.db import connect, init_db, schema_version
+    path = str(tmp_path / "n.db")
+    db = connect(path)
+    init_db(db)
+    db.execute("INSERT INTO restaurants(slug, name) VALUES ('a', 'A')"); db.commit()
+    assert schema_version(db) == 1
+    init_db(connect(path))
+    assert schema_version(db) == 1 and db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0] == 1
+
+
+def test_future_migrations_apply_once_in_order_after_a_safety_backup(tmp_path, monkeypatch):
+    import glob, sqlite3
+    from app import db as dbmod
+    path = str(tmp_path / "m.db")
+    d = dbmod.connect(path)
+    dbmod.init_db(d)
+    d.execute("INSERT INTO restaurants(slug, name) VALUES ('mama', 'Mama')"); d.commit()
+    monkeypatch.setattr(dbmod, "MIGRATIONS", [(3, "CREATE TABLE extra (x INTEGER);"), (2, "ALTER TABLE restaurants ADD COLUMN phone TEXT;")])
+    dbmod.init_db(dbmod.connect(path))
+    d2 = dbmod.connect(path)
+    assert dbmod.schema_version(d2) == 3
+    assert [r[0] for r in d2.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
+    assert d2.execute("SELECT slug, phone FROM restaurants").fetchone()[:] == ("mama", None)      # les données sont intactes
+    assert d2.execute("SELECT COUNT(*) FROM extra").fetchone()[0] == 0
+    copies = glob.glob(path + ".avant-migration-2-*")
+    assert len(copies) == 1 and sqlite3.connect(copies[0]).execute("SELECT slug FROM restaurants").fetchone()[0] == "mama"
+    dbmod.init_db(dbmod.connect(path))                                                              # une seconde ouverture ne rejoue rien
+    assert len(glob.glob(path + ".avant-migration-*")) == 1
+
+
+def test_a_failing_migration_leaves_the_database_untouched(tmp_path, monkeypatch):
+    from app import db as dbmod
+    path = str(tmp_path / "f.db")
+    d = dbmod.connect(path)
+    dbmod.init_db(d)
+    d.execute("INSERT INTO restaurants(slug, name) VALUES ('mama', 'Mama')"); d.commit()
+    monkeypatch.setattr(dbmod, "MIGRATIONS", [(2, "ALTER TABLE restaurants ADD COLUMN moitie TEXT;\nINSERT INTO table_qui_nexiste_pas VALUES (1);")])
+    with pytest.raises(dbmod.MigrationError, match="base inchangée"):
+        dbmod.init_db(dbmod.connect(path))
+    d2 = dbmod.connect(path)
+    assert dbmod.schema_version(d2) == 1
+    assert "moitie" not in [r[1] for r in d2.execute("PRAGMA table_info(restaurants)")]               # tout ou rien : pas de demi-migration
+    assert d2.execute("SELECT slug FROM restaurants").fetchone()[0] == "mama"
+    monkeypatch.setattr(dbmod, "MIGRATIONS", [])
+    dbmod.init_db(dbmod.connect(path))                                                              # et la base reste utilisable
+
+
+def test_a_database_newer_than_the_application_is_refused(tmp_path):
+    from app.db import MigrationError, connect, init_db
+    path = str(tmp_path / "futur.db")
+    d = connect(path)
+    init_db(d)
+    d.execute("INSERT INTO schema_migrations(version) VALUES (99)"); d.commit()
+    with pytest.raises(MigrationError, match="plus récente"):
+        init_db(connect(path))
+    with pytest.raises(MigrationError, match="plus récente"):
+        create_app(path)                                                                            # l'application ne démarre pas dessus
+
+
+def test_an_old_development_database_is_refused_with_a_clear_message(tmp_path):
+    import sqlite3
+    from app.db import MigrationError, connect, init_db
+    path = str(tmp_path / "vieille.db")
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE restaurants (id INTEGER PRIMARY KEY, slug TEXT)"); old.commit(); old.close()
+    with pytest.raises(MigrationError, match="ancienne version de développement"):
+        init_db(connect(path))
+
+
+def test_health_check_reports_ok_and_never_leaks_details(app):
+    from app import __version__
+    from app.db import connect
+    r = web(app).get("/healthz")
+    assert r.status_code == 200 and r.json() == {"status": "ok", "version": __version__, "schema": 1}
+    db = connect(app.state.db_path)
+    db.execute("DROP TABLE schema_migrations"); db.commit()
+    quiet = TestClient(app, base_url="http://testserver", raise_server_exceptions=False)
+    bad = quiet.get("/healthz")
+    assert bad.status_code == 503 and bad.json() == {"status": "erreur"} and "sqlite" not in bad.text.lower()
+
+
+def test_backup_is_consistent_verified_private_and_rotated(app, tmp_path, monkeypatch):
+    import os, sqlite3
+    from tools import backup as bk
+    _paid_order(app, 1, 1, total=4321)
+    stamps = iter(f"2026010{i}-000000" for i in range(1, 6))
+    monkeypatch.setattr(bk.time, "strftime", lambda fmt: next(stamps))
+    dest = str(tmp_path / "sauvegardes")
+    files = [bk.backup(app.state.db_path, dest, keep=3) for _ in range(5)]
+    assert sorted(os.listdir(dest)) == [os.path.basename(f) for f in files[-3:]]                   # seules les 3 dernières restent, un fichier chacune
+    last = files[-1]
+    assert oct(os.stat(last).st_mode & 0o777) == "0o600" and oct(os.stat(dest).st_mode & 0o777) == "0o700"   # lisible par le seul propriétaire
+    copy = sqlite3.connect(last)
+    assert copy.execute("PRAGMA integrity_check").fetchone()[0] == "ok" and copy.execute("SELECT total FROM orders").fetchone()[0] == 4321
+    with pytest.raises(FileNotFoundError):
+        bk.backup(str(tmp_path / "absente.db"), dest)
+
+
+def test_backup_never_contains_the_encryption_key_or_plain_payment_keys(app, fake, tmp_path):
+    from tools import backup as bk
+    patron = login(app, "mama", "patron")
+    _enable_online_payment(patron)
+    data = open(bk.backup(app.state.db_path, str(tmp_path / "b")), "rb").read()
+    assert SECRET.encode() not in data and b"SECRETS_KEY" not in data                              # la clé de paiement n'y est qu'en chiffré
+
+
+def test_patron_sees_cash_taken_but_not_yet_validated_by_the_client(app):
+    awa, patron, c = login(app, "mama", "awa"), login(app, "mama", "patron"), web(app)
+    oid = order(c, "tok-mama", {"lines": [{"item_id": 1, "qty": 2}]})
+    assert patron.get("/api/dashboard").json()["awaiting_code"] == []                               # pas encore encaissé
+    code = awa.post(f"/api/cashier/{oid}/receive").json()["code"]
+    w = patron.get("/api/dashboard").json()["awaiting_code"]
+    assert [(x["card_number"], x["cashier"], x["total"]) for x in w] == [(7, "awa", 7000)]
+    assert patron.get("/api/dashboard").json()["revenue"] == 0                                      # et ce n'est pas compté
+    c.post(f"/api/orders/{oid}/confirm-cash", json={"code": code})
+    assert patron.get("/api/dashboard").json()["awaiting_code"] == []
+    other = login(app, "bobo", "patron").get("/api/dashboard").json()
+    assert other["awaiting_code"] == []                                                             # jamais celui d'un autre restaurant
+
+
+def test_deployment_files_match_the_code_and_keep_secrets_out():
+    import pathlib, re
+    root = pathlib.Path(__file__).resolve().parent.parent
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    used = set()
+    for f in list((root / "app").glob("*.py")) + list((root / "tools").glob("*.py")):
+        used |= set(re.findall(r'(?:getenv|environ\.get)\(\s*"([A-Z_]+)"', f.read_text(encoding="utf-8")))
+    assert used >= {"ENV", "BASE_URL", "SECRETS_KEY", "DB_PATH", "MOBILE_MONEY_ENABLED"}
+    for name in sorted(used - {"PAYMENT_SECRET", "WINNERQR_AUTOSTART", "OLD_SECRETS_KEY", "NEW_SECRETS_KEY"}):   # développement, tests, et outil de rotation (variables d'un seul usage)
+        assert re.search(rf"^#?\s*{name}=", env_example, re.M), f"{name} manque dans .env.example"
+    assert re.search(r"^SECRETS_KEY=$", env_example, re.M) and re.search(r"^MOBILE_MONEY_ENABLED=0$", env_example, re.M)   # aucune valeur secrète livrée
+    assert "https://" in env_example
+    docker = (root / "Dockerfile").read_text(encoding="utf-8")
+    assert "USER app" in docker and "HEALTHCHECK" in docker and '"--workers", "1"' in docker and "ENV=prod" in docker
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    app_block = compose.split("caddy:")[0]
+    assert "expose:" in app_block and "ports:" not in app_block                                     # l'application n'est pas exposée à internet
+    assert re.search(r"^\.env$", (root / ".gitignore").read_text(encoding="utf-8"), re.M)
+    assert ".env" in (root / ".dockerignore").read_text(encoding="utf-8")
+    leaked = []
+    for f in [*root.glob("app/**/*"), *root.glob("tools/*"), *root.glob("docs/*"), root / "README.md", root / "Dockerfile", root / ".env.example"]:
+        if f.is_file() and f.suffix in {".py", ".js", ".md", ".html", ".css", ".example", ""}:
+            if re.search(r"sk_(live|sandbox|test)_[A-Za-z0-9]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY", f.read_text(encoding="utf-8", errors="ignore")):
+                leaked.append(str(f.relative_to(root)))
+    assert leaked == [], f"clé secrète trouvée dans : {leaked}"
+
+
+def test_encryption_key_rotation_is_all_or_nothing(app, fake, tmp_path):
+    from app.db import connect
+    from app.secrets_box import SecretsBox, generate_key
+    from tools.rotate_secrets_key import rotate
+    patron = login(app, "mama", "patron")
+    _enable_online_payment(patron)
+    db = connect(app.state.db_path)
+    blob = lambda: bytes(db.execute("SELECT secret_enc FROM payment_settings WHERE restaurant_id = 1").fetchone()[0])
+    known = generate_key()
+    # on chiffre directement avec une clé connue pour tester la rotation indépendamment de l'application
+    first = SecretsBox(known)
+    db.execute("UPDATE payment_settings SET secret_enc = ? WHERE restaurant_id = 1", (first.encrypt(SECRET),)); db.commit()
+    new_key = generate_key()
+    assert rotate(app.state.db_path, known, new_key) == 1
+    assert SecretsBox(new_key).decrypt(blob()) == SECRET                                           # lisible avec la nouvelle clé
+    with pytest.raises(ValueError):
+        SecretsBox(known).decrypt(blob())                                                          # plus avec l'ancienne
+    before = blob()
+    with pytest.raises(ValueError, match="illisible"):                                             # mauvaise « ancienne » clé : rien ne change
+        rotate(app.state.db_path, generate_key(), generate_key())
+    assert blob() == before

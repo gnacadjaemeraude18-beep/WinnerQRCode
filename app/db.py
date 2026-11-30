@@ -149,7 +149,70 @@ def connect(path: str) -> Db:
     return Db(path)
 
 
+# --- Migrations ---------------------------------------------------------------------------------
+# La version 1 est le schéma ci-dessus. Tout changement ULTÉRIEUR s'écrit ici comme une migration numérotée,
+# jamais en modifiant l'historique : la base d'un restaurant en production doit pouvoir être mise à niveau
+# sans perdre une seule ligne. Exemple d'une future migration :
+#     (2, "ALTER TABLE restaurants ADD COLUMN phone TEXT;"),
+# Chaque migration s'applique une seule fois, dans une transaction (tout ou rien), après une sauvegarde automatique.
+MIGRATIONS: list[tuple[int, str]] = []
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+def _backup_before_migration(conn, path: str, version: int) -> str | None:
+    """Copie de sécurité à côté de la base, avant de la modifier. Rien à faire pour une base vide."""
+    import os
+    import time as _time
+    if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    target = f"{path}.avant-migration-{version}-{_time.strftime('%Y%m%d-%H%M%S')}"
+    import sqlite3 as _sqlite3
+    dest = _sqlite3.connect(target)
+    try:
+        conn._conn().backup(dest)
+        dest.execute("PRAGMA journal_mode = DELETE")   # un seul fichier autonome, sans fichiers annexes -wal / -shm
+    finally:
+        dest.close()
+    os.chmod(target, 0o600)
+    return target
+
+
 def init_db(conn) -> None:
+    """Crée la base si elle est neuve, ou la met à niveau. Refuse de démarrer sur une base qu'elle ne comprend pas."""
     conn.execute("PRAGMA journal_mode = WAL")  # lectures et écriture en parallèle (réglage durable de la base)
-    conn.executescript(SCHEMA)
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations "
+                 "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))")
     conn.commit()
+    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+    latest = max([1] + [v for v, _ in MIGRATIONS])
+    if applied and max(applied) > latest:
+        raise MigrationError(f"Cette base est plus récente (version {max(applied)}) que l'application (version {latest}). "
+                             "Mettez l'application à jour : ne la faites jamais tourner sur une base plus récente.")
+    if 1 not in applied:
+        existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")} - {"schema_migrations"}
+        if existing and not {"restaurants", "orders", "payments", "payment_settings"} <= existing:
+            raise MigrationError("Cette base vient d'une ancienne version de développement et ne peut pas être mise à niveau. "
+                                 "Repartez d'une base neuve.")
+        conn.executescript(SCHEMA)
+        conn.execute("INSERT INTO schema_migrations(version) VALUES (1)")
+        conn.commit()
+        applied.add(1)
+    pending = [(v, sql) for v, sql in sorted(MIGRATIONS) if v not in applied]
+    if pending:
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        _backup_before_migration(conn, path, pending[0][0])
+    for version, sql in pending:
+        try:
+            conn.executescript(f"BEGIN;\n{sql}\nINSERT INTO schema_migrations(version) VALUES ({int(version)});\nCOMMIT;")
+        except Exception as e:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise MigrationError(f"Migration {version} échouée, base inchangée : {e}") from e
+    conn.commit()
+
+
+def schema_version(conn) -> int:
+    return conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]

@@ -33,7 +33,7 @@ sequenceDiagram
     Note over A: l'encaissement est crédité au caissier à cet instant
 ```
 
-**Mobile Money** : le client paie avec son téléphone, l'opérateur confirme au système par un webhook signé (HMAC), la commande passe en `payée`. La caisse n'est jamais concernée.
+**Mobile Money** : le client est envoyé sur la page de paiement du service de son restaurant (FedaPay), paie avec son téléphone, et revient sur sa commande. Le serveur **vérifie lui-même** auprès du service que la transaction est payée, pour le bon montant, avant de la passer en `payée`. La caisse n'est jamais concernée. L'argent va **directement sur le compte du restaurant**.
 
 Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` → `prete` → `servie`.
 
@@ -41,8 +41,8 @@ Statuts d'une commande : `en_attente_paiement` → `payee` → `en_preparation` 
 
 | Compte | Page | Rôle |
 |---|---|---|
-| **Administrateur** (la plateforme) | `/admin` | Crée, suspend et réactive des restaurants. N'a **pas** accès à leurs données. |
-| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, **`restaurant`** (logo, nom, couleur, mode de service, aperçu de l'écran client), `menu` (catégories, descriptions, photos), `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
+| **Administrateur** (la plateforme) | `/admin` | Vue d'ensemble, suivi des abonnements, réinitialisation du mot de passe d'un patron, gestion des administrateurs, création et suspension de restaurants. Voit l'**activité** des restaurants, jamais leurs commandes ni leur argent. |
+| **Patron** | `/r/<restaurant>/patron` | Tableau de bord du jour (chiffre, espèces / Mobile Money, plats les plus vendus, **espèces par caissier**), `historique` par période, **`restaurant`** (logo, nom, couleur, mode de service, aperçu de l'écran client), **`paiement`** (relier son compte de paiement), `menu` (catégories, descriptions, photos), `cartes` QR à imprimer, `comptes` de l'équipe. Peut dépanner à la caisse et en cuisine. |
 | **Caissier** (plusieurs possibles) | `/r/<restaurant>/caisse` | Voit **seulement** les clients qui paient en espèces. Encaisse, donne le code, peut annuler un clic par erreur (lui ou le patron) tant que le client n'a pas tapé son code. |
 | **Cuisine** | `/r/<restaurant>/cuisine` | Voit les commandes payées, les fait avancer : commencer, prête, servie. |
 | **Client** (sans compte) | `/c/<jeton>` (le QR de sa carte) | Voit le menu aux couleurs du restaurant (logo, catégories, photos), commande, choisit son paiement, tape son code, suit sa commande. Rien à installer, aucun compte. |
@@ -55,7 +55,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 65 tests
+pytest                                           # 115 tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -70,8 +70,10 @@ pytest                                           # 65 tests
 | `BASE_URL` | Adresse publique inscrite dans les QR codes | adresse de la requête |
 | `PAYMENT_SECRET` | Secret de signature du webhook de paiement | `dev-payment-secret` (**à changer**) |
 | `TZ_OFFSET_HOURS` | Décalage horaire pour « le jour » (Bénin = UTC+1) | `1` |
-| `ENV` | `dev` active la route de paiement simulé ; **mettre `prod` en production** (cookies sécurisés, Mobile Money simulé retiré) | `dev` |
-| `MOBILE_MONEY_ENABLED` | `1` propose Mobile Money au client (à activer quand le vrai paiement est branché) | `1` en `dev`, `0` sinon |
+| `ENV` | `dev` active le paiement simulé ; **mettre `prod` en production** (cookies sécurisés, HSTS, API masquée) | `dev` |
+| `SECRETS_KEY` | Chiffre les clés de paiement des restaurants (`python -m tools.make_secrets_key`) ; **obligatoire en `prod`** | — |
+| `MOBILE_MONEY_ENABLED` | Interrupteur général du paiement en ligne : `1` seulement une fois FedaPay validé en sandbox | `1` en `dev`, `0` sinon |
+| `TRIAL_DAYS` | Essai offert à un nouveau restaurant | `30` |
 | `STALE_HOURS` | Délai après lequel une commande jamais payée et jamais encaissée disparaît | `6` |
 
 ## Sécurité en bref
@@ -84,17 +86,19 @@ pytest                                           # 65 tests
 
 ## État du projet
 
-**Fait et testé (65 tests)** : identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé (115 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
-- [ ] Paiement Mobile Money réel via un agrégateur (au Bénin : MTN, Moov, Celtiis), avec un compte marchand et un secret de webhook **par restaurant**. Pour l'instant, le paiement est simulé en mode `dev`.
-- [ ] Hébergement : HTTPS, sauvegardes de la base, nom de domaine.
-- [ ] Migration de la base (aujourd'hui, un changement de schéma oblige à repartir d'une base neuve).
-- [ ] Abonnement et facturation des restaurants.
+- [ ] **Valider FedaPay en sandbox** (guide : `docs/deploiement.md`, section 9). Le code est prêt, mais n'a jamais parlé au vrai service.
+- [ ] **Première installation d'essai** sur un serveur (Docker non testé ici), puis essai sur de vrais téléphones.
+- [ ] Facturation automatique des abonnements (aujourd'hui suivis à la main depuis `/admin`).
+- [ ] Double authentification pour les patrons et le propriétaire ; audit de sécurité par un tiers avant de manipuler beaucoup d'argent.
 
 ## Pour aller plus loin
 
 - [`docs/architecture.md`](docs/architecture.md) : données, isolation, liste complète des routes, décisions de conception, limites connues.
+- [`docs/securite.md`](docs/securite.md) : menaces, protections (toutes testées), et ce qui reste à votre charge.
+- [`docs/deploiement.md`](docs/deploiement.md) : mise en ligne, sauvegardes, mises à jour, surveillance, **validation de FedaPay**, incidents, liste de contrôle.
 
 ## Structure du dépôt
 
@@ -105,11 +109,19 @@ app/
   auth.py        mots de passe et jetons de session
   images.py      logos et photos : relus, redimensionnés, ré-encodés ; couleur du logo
   theme.py       thème clair et sombre déduit d'une couleur, contrastes garantis
+  payments.py    module de paiement interchangeable (FedaPay) : vérification auprès du service
+  secrets_box.py chiffrement des clés de paiement
   static/        écran du client et pages du personnel (HTML + JavaScript, sans dépendance)
 tools/
-  create_admin.py   crée le compte administrateur de la plateforme
+  create_admin.py        crée le compte administrateur de la plateforme
+  backup.py              sauvegarde cohérente avec rotation
+  make_secrets_key.py    génère la clé de chiffrement
+  rotate_secrets_key.py  change la clé de chiffrement
 tests/
-  test_flow.py      65 tests : parcours, rôles, isolation, concurrence, côté client, images, thème
+  test_flow.py      115 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
 docs/
   architecture.md   documentation technique
+  securite.md       menaces et protections
+  deploiement.md    mise en ligne, sauvegardes, validation du paiement
+Dockerfile, docker-compose.yml, Caddyfile, .env.example   déploiement (Docker non testé ici)
 ```
