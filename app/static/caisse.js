@@ -2,11 +2,13 @@
 let note = "";
 
 async function post(path) { return api(path, { method: "POST" }); }
+const ARM_MS = 4000;   // deux clics (armer, puis confirmer) pour ne pas se tromper de carte
 
 async function receive(o, btn) {
-  if (!btn.dataset.armed) {  // deux clics : « Encaisser » puis « Confirmer », pour ne pas se tromper de carte
+  const label = `Encaisser ${fcfa(o.total)}`;
+  if (!btn.dataset.armed) {
     btn.dataset.armed = "1"; btn.textContent = `Confirmer : ${fcfa(o.total)} reçus ?`; btn.className = "confirm";
-    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = "Encaisser"; btn.className = ""; } }, 4000);
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = label; btn.className = ""; } }, ARM_MS);
     return;
   }
   delete btn.dataset.armed;  // la confirmation est faite : l'écran peut se rafraîchir
@@ -24,7 +26,7 @@ async function newCode(o, btn) {
 async function undo(o, btn) {
   if (!btn.dataset.armed) {
     btn.dataset.armed = "1"; btn.textContent = "Confirmer l'annulation ?";
-    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = "Annuler l'encaissement"; } }, 4000);
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = "Annuler l'encaissement"; } }, ARM_MS);
     return;
   }
   delete btn.dataset.armed; btn.disabled = true;
@@ -32,37 +34,41 @@ async function undo(o, btn) {
   await load().catch(() => {});
 }
 
-function card(o) {
-  const c = el("div", "card");
-  c.append(el("h2", "", `Carte ${o.card_number}`), el("div", "", fcfa(o.total)));
+function ticket(o) {
+  const t = el("article", "ticket" + (o.mine ? " mine" : ""));
+  const top = el("div", "top"); top.append(el("span", "no", `Carte ${o.card_number}`),
+    el("span", "wait", minutesSince(o.created_at) < 1 ? "À l'instant" : `Depuis ${minutesSince(o.created_at)} min`));
+  t.append(top, el("div", "amount", fcfa(o.total)));
   if (!o.code) {
-    c.append(el("div", "muted", `Commandée il y a ${minutesSince(o.created_at)} min`));
-    const b = el("button", "", "Encaisser"); b.onclick = () => receive(o, b); c.append(b);
-  } else {
-    c.append(el("div", "muted", `Encaissé par ${o.received_by}`));
-    c.append(el("div", "muted", "Donnez ce code au client, il le tape sur son téléphone :"));
-    c.append(el("div", "bigcode", o.code.split("").join(" ")));
-    c.append(el("div", "muted", "En attente de sa saisie…"));
-    const row = el("div"); row.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
-    const b = el("button", "small", "Nouveau code"); b.onclick = () => newCode(o, b); row.append(b);
-    if (o.can_undo) {  // erreur de clic : deux clics aussi, pour ne pas annuler par erreur
-      const u = el("button", "small danger", "Annuler l'encaissement"); u.onclick = () => undo(o, u); row.append(u);
-    }
-    c.append(row);
+    const b = el("button", "", `Encaisser ${fcfa(o.total)}`); b.onclick = () => receive(o, b); t.append(b);
+    return t;
   }
-  return c;
+  t.append(el("div", "muted", `Encaissé par ${o.received_by}`));
+  const stamp = el("div", "stamp"); stamp.append(el("div", "code", o.code.split("").join(" ")),
+    el("div", "cap", "Donnez ce code au client : il le tape sur son téléphone."));
+  t.append(stamp, el("div", "muted small", "En attente de sa saisie…"));
+  const row = el("div", "chips");
+  const again = el("button", "small", "Nouveau code"); again.onclick = () => newCode(o, again); row.append(again);
+  if (o.can_undo) {  // erreur de clic : deux clics aussi, pour ne pas annuler par erreur
+    const u = el("button", "small danger", "Annuler l'encaissement"); u.onclick = () => undo(o, u); row.append(u);
+  }
+  t.append(row);
+  return t;
 }
 
 async function load() {
   const orders = await api("/api/cashier/pending");
   const main = document.getElementById("main");
   if (document.querySelector("[data-armed]")) return;  // ne pas écraser une confirmation en cours
-  document.getElementById("info").textContent = `${orders.length} en attente`;
+  document.getElementById("info").textContent = orders.length ? `${orders.length} en attente` : "Personne en attente";
   main.replaceChildren();
-  if (note) { const n = el("div", "card", note); n.style.cssText = "border-color:var(--wait);margin-bottom:16px"; main.append(n); }
-  if (!orders.length) { main.append(el("div", "empty", "Aucun client n'attend à la caisse")); return; }
-  const grid = el("div", "grid");
-  for (const o of orders) grid.append(card(o));
+  if (note) main.append(banner(note, "warn"));
+  if (!orders.length) {
+    const e = el("div", "empty"); e.append(el("b", "", "Aucun client n'attend à la caisse"), "Les clients qui choisissent de payer en espèces apparaissent ici.");
+    main.append(e); return;
+  }
+  const grid = el("div", "tickets");
+  for (const o of orders) grid.append(ticket(o));
   main.append(grid);
 }
 poll(load);

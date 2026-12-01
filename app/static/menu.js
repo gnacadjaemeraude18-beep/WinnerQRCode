@@ -14,15 +14,15 @@ function categorySelect(value) {
 }
 
 function categoriesCard() {
-  const card = el("div", "card"); card.append(el("h2", "", "Catégories"));
+  const card = el("section", "card"); card.append(el("h2", "", "Catégories"));
   card.append(el("p", "muted", "Regroupez vos plats (Burgers, Boissons, Desserts…). Vos clients les voient dans cet ordre."));
   const add = el("form", "chips"); const name = field("input", { placeholder: "Nouvelle catégorie", maxLength: 40, required: true });
   add.append(name, el("button", "small", "Ajouter"));
   add.onsubmit = (e) => { e.preventDefault(); act(() => send("/api/menu/categories", "POST", { name: name.value }), `Catégorie « ${name.value} » ajoutée`); };
   card.append(add);
   cats.forEach((c, i) => {
-    const row = el("div", "chips"); row.style.marginTop = "10px";
-    const n = field("input", { value: c.name, maxLength: 40 }); n.style.flex = "1 1 160px";
+    const row = el("div", "chips");
+    const n = field("input", { value: c.name, maxLength: 40 }); n.classList.add("grow");
     const move = (d) => { const ids = cats.map((x) => x.id); [ids[i], ids[i + d]] = [ids[i + d], ids[i]]; act(() => send("/api/menu/categories/order", "PUT", { ids }), "Ordre enregistré"); };
     const up = el("button", "small", "↑"); up.type = "button"; up.disabled = i === 0; up.setAttribute("aria-label", "Monter"); up.onclick = () => move(-1);
     const down = el("button", "small", "↓"); down.type = "button"; down.disabled = i === cats.length - 1; down.setAttribute("aria-label", "Descendre"); down.onclick = () => move(1);
@@ -38,7 +38,7 @@ function categoriesCard() {
 }
 
 function newItemCard() {
-  const card = el("div", "card"); card.append(el("h2", "", "Nouveau plat"));
+  const card = el("section", "card"); card.append(el("h2", "", "Nouveau plat"));
   const f = el("form", "fields");
   const name = field("input", { placeholder: "Nom du plat", required: true, maxLength: 80 });
   const price = field("input", { type: "number", min: 0, placeholder: "Prix (F)", required: true });
@@ -51,9 +51,9 @@ function newItemCard() {
 
 function itemCard(it) {
   const card = el("div", "card item");
-  const left = el("div"); left.style.cssText = "display:flex;flex-direction:column;gap:8px;align-items:flex-start";
+  const left = el("div", "stack start");
   if (it.photo) { const i = el("img", "thumb"); i.src = it.photo; i.alt = it.name; left.append(i); } else left.append(el("div", "thumb", "Pas de photo"));
-  const file = el("input"); file.type = "file"; file.accept = "image/png,image/jpeg,image/webp"; file.style.display = "none";
+  const file = el("input"); file.type = "file"; file.accept = "image/png,image/jpeg,image/webp"; file.hidden = true;
   file.onchange = () => { if (file.files[0]) act(() => api(`/api/menu/items/${it.id}/photo`, { method: "POST", body: file.files[0] }), `Photo de « ${it.name} » enregistrée`); };
   const pick = el("button", "small", it.photo ? "Changer la photo" : "Ajouter une photo"); pick.type = "button"; pick.onclick = () => file.click();
   left.append(pick, file);
@@ -75,14 +75,14 @@ function itemCard(it) {
 async function load() {
   [cats, items] = await Promise.all([api("/api/menu/categories"), api("/api/menu/items")]);
   const main = document.getElementById("main"); main.replaceChildren();
-  if (msgText) { const m = el("div", "card", msgText); m.style.cssText = "margin-bottom:16px;border-color:var(--wait)"; main.append(m); }
+  if (msgText) main.append(banner(msgText, msgText.startsWith("Erreur") ? "bad" : "ok"));
   main.append(categoriesCard(), newItemCard());
-  if (!items.length) { main.append(el("div", "empty", "Aucun plat pour l'instant : ajoutez le premier ci-dessus.")); return; }
+  if (!items.length) { const e = el("div", "empty"); e.append(el("b", "", "Aucun plat pour l'instant"), "Ajoutez le premier avec le formulaire « Nouveau plat »."); main.append(e); return; }
   const groups = [...cats.map((c) => [c.name, items.filter((i) => i.category_id === c.id)]), [cats.length ? "Sans catégorie" : "Plats", items.filter((i) => i.category_id === null)]];
   for (const [title, list] of groups) {
     if (!list.length) continue;
-    const h = el("h2", "", `${title} (${list.length})`); h.style.margin = "22px 0 10px"; main.append(h);
-    const g = el("div"); g.style.cssText = "display:flex;flex-direction:column;gap:12px";
+    main.append(el("h2", "section-title", `${title} (${list.length})`));
+    const g = el("div", "stack");
     for (const it of list) g.append(itemCard(it));
     main.append(g);
   }

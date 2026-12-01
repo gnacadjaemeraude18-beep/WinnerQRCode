@@ -9,15 +9,15 @@ async function act(fn, ok) {
   await load();
 }
 const STATE = {
-  actif: ["Actif", "var(--ok)"], jamais_connecte: ["Jamais connecté", "var(--wait)"],
-  a_changer: ["Doit choisir son mot de passe", "var(--wait)"], provisoire_expire: ["Provisoire expiré", "var(--danger)"],
+  actif: ["Actif", "ok"], jamais_connecte: ["Jamais connecté", "wait"],
+  a_changer: ["Doit choisir son mot de passe", "wait"], provisoire_expire: ["Provisoire expiré", "bad"],
 };
 const when = (utc) => { if (!utc) return ""; const d = Math.floor((Date.now() - new Date(utc.replace(" ", "T") + "Z")) / 864e5); return d <= 0 ? "aujourd'hui" : d === 1 ? "hier" : `il y a ${d} jours`; };
 
 function newAccountForm() {
-  const card = el("div", "card"); card.append(el("h2", "", "Nouveau compte"));
-  card.append(el("p", "muted small", "Le système génère un mot de passe provisoire, affiché une seule fois. Vous le transmettez à la personne, qui le remplace dès sa première connexion : vous ne connaîtrez jamais son vrai mot de passe."));
-  const form = el("form"); form.style.cssText = "display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end";
+  const card = el("section", "card"); card.append(el("h2", "", "Nouveau compte"));
+  card.append(el("p", "muted", "Le système génère un mot de passe provisoire, affiché une seule fois. Vous le transmettez à la personne, qui le remplace dès sa première connexion : vous ne connaîtrez jamais son vrai mot de passe."));
+  const form = el("form", "fields");
   const name = el("input", "field"); name.placeholder = "Nom (ex : awa)"; name.required = true; name.autocomplete = "off"; name.minLength = 2;
   const role = el("select", "field"); for (const [v, l] of Object.entries(ROLES)) role.append(new Option(l, v));
   form.append(name, role, el("button", "", "Créer le compte"));
@@ -34,12 +34,13 @@ function newAccountForm() {
 
 function row(u) {
   const tr = el("tr");
-  const [label, color] = STATE[u.state] || STATE.actif;
-  const st = el("td"); const b = el("span", "", label); b.style.cssText = `color:${color};border:1px solid ${color};border-radius:99px;padding:2px 10px;font-size:.8rem;white-space:nowrap`;
-  st.append(b); if (u.state === "actif" && u.last_login_at) st.append(el("br"), el("span", "muted small", `connecté ${when(u.last_login_at)}`));
-  if (!u.active) st.append(el("br"), el("span", "muted small", "compte désactivé"));
-  tr.append(el("td", "", u.name), el("td", "", ROLES[u.role]), st);
-  const actions = el("td", "num");
+  const [label, kind] = STATE[u.state] || STATE.actif;
+  const st = el("td"); st.append(pill(label, kind));
+  if (u.state === "actif" && u.last_login_at) st.append(el("div", "muted small", `connecté ${when(u.last_login_at)}`));
+  if (!u.active) st.append(el("div", "muted small", "compte désactivé"));
+  const nameCell = el("td"); nameCell.append(el("b", "", u.name));
+  tr.append(nameCell, el("td", "", ROLES[u.role]), st);
+  const actions = el("td"); const acts = el("div", "chips"); actions.append(acts);
   if (me && u.name !== me.name) {
     const reset = el("button", "small", "Nouveau provisoire"); reset.type = "button"; reset.title = "Mot de passe oublié : en générer un nouveau";
     reset.onclick = () => {
@@ -59,19 +60,20 @@ function row(u) {
         .then((r) => { msgText = r.history_kept ? `Compte « ${u.name} » supprimé. Son nom reste dans l'historique de ses encaissements.` : `Compte « ${u.name} » supprimé.`; load(); })
         .catch((e) => { msgText = "Erreur : " + e.message; load(); });
     };
-    actions.append(reset, toggle, del);
-  } else actions.append(el("span", "muted small", "c'est vous : « Changer mon mot de passe » en haut"));
+    acts.append(reset, toggle, del);
+  } else acts.append(el("span", "muted small", "C'est vous : changez votre mot de passe depuis le menu en haut à droite."));
   tr.append(actions); return tr;
 }
 
 async function load() {
   users = await api("/api/users");
   const main = document.getElementById("main"); main.replaceChildren(newAccountForm());
-  const msg = el("div", "muted", msgText); msg.style.cssText = "margin:4px 0 12px;min-height:1.4em"; msg.id = "msg";
-  const card = el("div", "card"); card.append(el("h2", "", "Comptes"));
-  const wrap = el("div"); wrap.style.overflowX = "auto"; const t = el("table");
-  const head = el("tr"); for (const h of ["Nom", "Rôle", "État", ""]) head.append(el("th", "", h)); t.append(head);
+  const card = el("section", "card"); card.append(el("h2", "", `Comptes (${users.length})`));
+  const wrap = el("div", "scroll"); const t = el("table");
+  const head = el("tr"); for (const h of ["Nom", "Rôle", "État", "Actions"]) head.append(el("th", "", h)); t.append(head);
   for (const u of users) t.append(row(u));
-  wrap.append(t); card.append(wrap); main.append(msg, card);
+  wrap.append(t); card.append(wrap);
+  if (msgText) { const msg = banner(msgText, msgText.startsWith("Erreur") ? "bad" : "ok"); msg.id = "msg"; main.prepend(msg); }
+  main.append(card);
 }
 (async () => { me = await init(); if (me) load().catch(() => {}); })();

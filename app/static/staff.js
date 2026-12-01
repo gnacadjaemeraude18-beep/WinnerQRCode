@@ -1,24 +1,73 @@
-// Utilitaires communs aux pages du personnel : connexion par compte, appels API.
+// Utilitaires communs aux pages du personnel : en-tête, connexion par compte, appels API.
 // L'adresse du restaurant vient de l'URL (/r/<slug>/...). Sur /admin, pas de restaurant.
 const SLUG = (location.pathname.match(/^\/r\/([^/]+)/) || [])[1] || "";
 const BASE = SLUG ? `/r/${SLUG}/` : "/";
+const PATRON_PAGES = [["patron", "Tableau de bord"], ["historique", "Historique"], ["menu", "Menu"], ["cartes", "Cartes QR"],
+  ["comptes", "Comptes"], ["paiement", "Paiement en ligne"], ["restaurant", "Mon restaurant"]];
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const banner = (text, kind) => { const b = el("div", "banner" + (kind ? " " + kind : ""), text); b.setAttribute("role", "status"); return b; };
+const pill = (text, kind) => el("span", "pill" + (kind ? " " + kind : ""), text);
+const fcfa = (n) => n.toLocaleString("fr-FR") + " F";
+function minutesSince(sqlUtc) {  // SQLite stocke en UTC : "AAAA-MM-JJ HH:MM:SS"
+  return Math.max(0, Math.round((Date.now() - new Date(sqlUtc.replace(" ", "T") + "Z")) / 60000));
+}
+
+// ---------- en-tête commun : marque, navigation, titre de la page ----------
+function buildShell() {
+  const d = document.body.dataset;
+  const bar = el("header", "bar"), row = el("div", "bar-row");
+  const brand = el("div", "brand"), logo = el("img"); logo.alt = ""; logo.hidden = true; logo.id = "brand-logo";
+  const name = el("span", "", SLUG ? SLUG : "Plateforme"); name.id = "brand-name";
+  brand.append(logo, name);
+  const user = el("details", "user"); user.id = "who"; user.hidden = true;
+  row.append(brand, user); bar.append(row);
+  if (d.nav === "patron") {
+    const tabs = el("nav", "tabs"); tabs.setAttribute("aria-label", "Pages du patron");
+    for (const [page, label] of PATRON_PAGES) {
+      const a = el("a", "", label); a.href = BASE + page; if (page === d.page) a.setAttribute("aria-current", "page"); tabs.append(a);
+    }
+    bar.append(tabs);
+  }
+  const head = el("div", "pagehead"); head.append(el("h1", "", d.title || document.title));
+  if (d.live) { const live = el("span", "live"); const dot = el("span", "dot"); dot.id = "dot"; const info = el("span"); info.id = "info"; live.append(dot, info); head.append(live); }
+  document.body.prepend(bar, head);
+}
+
+// La couleur du restaurant, déjà vérifiée côté serveur pour les contrastes (clair et sombre).
+function applyBrand(me) {
+  const r = me.restaurant;
+  if (r && r.theme) {
+    const vars = (k) => `--accent:${k.accent};--accent-fg:${k.accent_fg};--accent-soft:${k.accent_soft};`;
+    const st = el("style"); st.textContent = `:root{${vars(r.theme.light)}}@media (prefers-color-scheme: dark){:root{${vars(r.theme.dark)}}}`;
+    document.head.append(st);
+  }
+  document.getElementById("brand-name").textContent = r ? r.name : "Plateforme";
+  if (r && r.logo) { const i = document.getElementById("brand-logo"); i.src = r.logo; i.hidden = false; }
+}
+
+// ---------- connexion ----------
 function showLogin(message) {
   if (document.querySelector(".overlay")) return;
-  const o = document.createElement("div");
-  o.className = "overlay";
-  o.innerHTML = '<form><h1>Connexion</h1><div class="muted" id="rest"></div><input id="n" placeholder="Nom" autocomplete="username" autofocus>' +
-    '<input id="p" type="password" placeholder="Mot de passe" autocomplete="current-password">' +
-    '<div class="muted" id="err"></div><button>Entrer</button></form>';
-  o.querySelector("#err").textContent = message || "";
-  o.querySelector("#rest").textContent = SLUG ? `Restaurant : ${SLUG}` : "Administration de la plateforme";
-  o.querySelector("form").onsubmit = async (e) => {
+  const o = el("div", "overlay"), f = el("form");
+  const n = el("input"); n.id = "n"; n.placeholder = "Nom"; n.autocomplete = "username"; n.autofocus = true; n.required = true;
+  const p = el("input"); p.id = "p"; p.type = "password"; p.placeholder = "Mot de passe"; p.autocomplete = "current-password"; p.required = true;
+  const err = el("div", "err", message || ""); err.id = "err"; err.setAttribute("role", "alert");
+  const rest = el("div", "muted", SLUG ? `Restaurant : ${SLUG}` : "Administration de la plateforme"); rest.id = "rest";
+  f.append(el("h1", "", "Connexion"), rest, n, p, err, el("button", "", "Entrer"));
+  f.onsubmit = async (e) => {
     e.preventDefault();
     const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ restaurant: SLUG || null, name: o.querySelector("#n").value.trim(), password: o.querySelector("#p").value }) });
+      body: JSON.stringify({ restaurant: SLUG || null, name: n.value.trim(), password: p.value }) });
     if (r.ok) location.reload();
-    else o.querySelector("#err").textContent = (await r.json().catch(() => ({}))).detail || "Erreur";
+    else err.textContent = (await r.json().catch(() => ({}))).detail || "Connexion impossible. Réessayez.";
   };
-  document.body.append(o);
+  o.append(f); document.body.append(o); n.focus();
 }
 
 async function api(path, opts = {}) {
@@ -27,7 +76,8 @@ async function api(path, opts = {}) {
   if (r.status === 403) {
     const d = await r.clone().json().catch(() => ({}));
     if (d.detail === "password_change_required") { showPasswordChange(true); throw new Error("changement de mot de passe requis"); }
-    document.getElementById("main").replaceChildren(el("div", "empty", "Accès refusé pour votre rôle")); throw new Error("refusé");
+    const empty = el("div", "empty"); empty.append(el("b", "", "Accès refusé"), "Votre rôle ne donne pas accès à cette page.");
+    document.getElementById("main").replaceChildren(empty); throw new Error("refusé");
   }
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
@@ -36,81 +86,64 @@ async function api(path, opts = {}) {
 // Changer SON mot de passe. « forced » : mot de passe provisoire à remplacer, rien d'autre n'est accessible avant.
 function showPasswordChange(forced) {
   if (document.querySelector(".overlay.pw")) return;
-  const o = document.createElement("div"); o.className = "overlay pw";
-  const f = document.createElement("form");
-  const h = el("h1", "", forced ? "Choisissez votre mot de passe" : "Changer mon mot de passe");
+  const o = el("div", "overlay pw"), f = el("form");
   const intro = el("div", "muted", forced
     ? "Ce mot de passe provisoire a été créé pour vous. Choisissez-en un que vous seul connaîtrez : personne d'autre, pas même la personne qui a créé votre compte, ne pourra le connaître."
     : "Votre mot de passe actuel est demandé pour confirmer que c'est bien vous.");
-  const mk = (id, ph, ac) => { const i = document.createElement("input"); i.type = "password"; i.id = id; i.placeholder = ph; i.autocomplete = ac; i.required = true; return i; };
+  const mk = (id, ph, ac) => { const i = el("input"); i.type = "password"; i.id = id; i.placeholder = ph; i.autocomplete = ac; i.required = true; return i; };
   const cur = mk("pw-cur", forced ? "Mot de passe provisoire" : "Mot de passe actuel", "current-password");
   const nw = mk("pw-new", "Nouveau mot de passe (8 caractères minimum)", "new-password"); nw.minLength = 8;
   const again = mk("pw-again", "Répétez le nouveau mot de passe", "new-password");
   const hint = el("div", "muted small", "Évitez les mots de passe courants et ne le réutilisez pas ailleurs.");
-  const err = el("div", "muted"); err.id = "pw-err";
+  const err = el("div", "err"); err.id = "pw-err"; err.setAttribute("role", "alert");
   const go = el("button", "", "Enregistrer"); go.type = "submit";
-  f.append(h, intro, cur, nw, again, hint, err, go);
-  if (!forced) { const cancel = el("button", "small", "Annuler"); cancel.type = "button"; cancel.style.cssText = "background:none;color:var(--muted)"; cancel.onclick = () => o.remove(); f.append(cancel); }
+  f.append(el("h1", "", forced ? "Choisissez votre mot de passe" : "Changer mon mot de passe"), intro, cur, nw, again, hint, err, go);
+  if (!forced) { const cancel = el("button", "small", "Annuler"); cancel.type = "button"; cancel.onclick = () => o.remove(); f.append(cancel); }
   f.onsubmit = async (e) => {
     e.preventDefault(); err.textContent = "";
     if (nw.value !== again.value) { err.textContent = "Les deux nouveaux mots de passe ne sont pas identiques."; return; }
     go.disabled = true;
     const r = await fetch("/api/me/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ current_password: cur.value, new_password: nw.value }) });
     if (r.ok) { if (forced) location.reload(); else { o.remove(); alert_note("Mot de passe changé. Vos autres appareils ont été déconnectés."); } return; }
-    go.disabled = false; err.style.color = "var(--danger)"; err.textContent = (await r.json().catch(() => ({}))).detail || "Erreur";
+    go.disabled = false; err.textContent = (await r.json().catch(() => ({}))).detail || "Le mot de passe n'a pas pu être changé. Réessayez.";
   };
   o.append(f); document.body.append(o); cur.focus();
 }
 
 function alert_note(text) {
-  const n = el("div", "card", text); n.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;max-width:30rem;margin:0 auto;border-color:var(--ok);z-index:60";
-  document.body.append(n); setTimeout(() => n.remove(), 5000);
+  const n = banner(text, "ok toast"); document.body.append(n); setTimeout(() => n.remove(), 5000);
 }
 
 // Affiche UNE SEULE FOIS un mot de passe provisoire généré par le système, à transmettre à la personne concernée.
 function revealPassword({ name, role, password, days, title }) {
-  const o = document.createElement("div"); o.className = "overlay pw";
-  const f = document.createElement("div"); f.style.cssText = "display:flex;flex-direction:column;gap:12px;width:min(460px,100%)";
+  const o = el("div", "overlay pw"), f = el("div", "sheet");
   f.append(el("h1", "", title || "Mot de passe provisoire"));
   f.append(el("div", "", `À donner à ${name}${role ? ` (${role})` : ""}.`));
-  const code = el("div", "", password); code.style.cssText = "font:700 1.25rem/1.4 ui-monospace,Menlo,Consolas,monospace;padding:14px;background:var(--card);border:1px solid var(--ok);border-radius:10px;text-align:center;overflow-wrap:anywhere;user-select:all";
-  f.append(code);
+  const code = el("div", "secret", password); f.append(code);
   const copy = el("button", "small", "Copier"); copy.type = "button";
   copy.onclick = async () => { try { await navigator.clipboard.writeText(password); copy.textContent = "Copié"; } catch (e) { const r = document.createRange(); r.selectNodeContents(code); getSelection().removeAllRanges(); getSelection().addRange(r); copy.textContent = "Sélectionné : copiez-le"; } };
   f.append(copy);
-  const warn = el("div", "muted small", `Ce mot de passe ne s'affichera plus, et personne ne pourra le relire : notez-le ou transmettez-le maintenant. ${name} devra le remplacer par son propre mot de passe dès sa première connexion, dans les ${days} jours. Passé ce délai, il faudra en générer un nouveau.`);
+  const warn = banner(`Ce mot de passe ne s'affichera plus, et personne ne pourra le relire : notez-le ou transmettez-le maintenant. ${name} devra le remplacer par son propre mot de passe dès sa première connexion, dans les ${days} jours. Passé ce délai, il faudra en générer un nouveau.`, "warn");
   const done = el("button", "", "J'ai transmis le mot de passe"); done.type = "button"; done.onclick = () => { o.remove(); if (o.onclose) o.onclose(); };
   f.append(warn, done); o.append(f); document.body.append(o);
   return o;
 }
 
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-
-function minutesSince(sqlUtc) {  // SQLite stocke en UTC : "AAAA-MM-JJ HH:MM:SS"
-  return Math.max(0, Math.round((Date.now() - new Date(sqlUtc.replace(" ", "T") + "Z")) / 60000));
-}
-
-async function init() {  // vérifie la connexion, affiche le nom et le bouton de déconnexion
+async function init() {  // vérifie la connexion, affiche le nom et le menu de la personne connectée
   let me;
   try { me = await api("/api/me"); } catch (e) { return null; }
-  document.querySelectorAll("a[data-page]").forEach((a) => { a.href = BASE + a.dataset.page; });
-  if (me.restaurant && me.restaurant.logo) {   // le logo du restaurant à côté du titre
-    const h = document.querySelector("header h1"), img = el("img");
-    img.src = me.restaurant.logo; img.alt = ""; img.style.cssText = "height:28px;width:28px;object-fit:contain;border-radius:6px;vertical-align:middle;margin-right:10px;background:#fff";
-    if (h) h.prepend(img);
-  }
+  applyBrand(me);
   if (me.must_change_password) { showPasswordChange(true); return null; }   // rien d'autre n'est accessible avant
-  const who = document.getElementById("who");
-  who.textContent = `${me.name} (${me.role}${me.restaurant ? ", " + me.restaurant.name : ""}) `;
-  const pw = el("button", "link", "Changer mon mot de passe"); pw.onclick = () => showPasswordChange(false); who.append(pw);
-  const out = el("button", "link", "Déconnexion");
+  const who = document.getElementById("who"); who.hidden = false; who.replaceChildren();
+  const label = el("summary"); label.append(el("span", "who-name", me.name)); who.append(label);
+  const menu = el("div", "menu");
+  menu.append(el("div", "", me.name), el("div", "muted small", `${me.role}${me.restaurant ? ", " + me.restaurant.name : ""}`));
+  const pw = el("button", "small", "Changer mon mot de passe"); pw.type = "button"; pw.onclick = () => { who.open = false; showPasswordChange(false); };
+  const out = el("button", "small", "Déconnexion"); out.type = "button";
   out.onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); };
-  who.append(out);
+  menu.append(pw, out); who.append(menu);
+  document.addEventListener("click", (e) => { if (!who.contains(e.target)) who.open = false; });   // se referme en cliquant ailleurs
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") who.open = false; });
   return me;
 }
 
@@ -118,8 +151,9 @@ async function poll(fn, ms = 3000) {
   const dot = document.getElementById("dot");
   if (!(await init())) return;
   const tick = async () => {
-    try { await fn(); dot.className = "dot"; } catch (e) { dot.className = "dot off"; }
+    try { await fn(); if (dot) dot.className = "dot"; } catch (e) { if (dot) dot.className = "dot off"; }
   };
   tick(); setInterval(tick, ms);
 }
-const fcfa = (n) => n.toLocaleString("fr-FR") + " F";
+
+buildShell();

@@ -102,6 +102,7 @@ pytest                                           # 131 tests
 - [`docs/architecture.md`](docs/architecture.md) : données, isolation, liste complète des routes, décisions de conception, limites connues.
 - [`docs/securite.md`](docs/securite.md) : menaces, protections (toutes testées), et ce qui reste à votre charge.
 - [`docs/deploiement.md`](docs/deploiement.md) : mise en ligne, sauvegardes, mises à jour, surveillance, **validation de FedaPay**, incidents, liste de contrôle.
+- [`docs/interface.md`](docs/interface.md) : design de l'interface (le ticket, la couleur du restaurant), composants communs, règles à garder.
 
 ## Structure du dépôt
 

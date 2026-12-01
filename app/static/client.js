@@ -44,7 +44,7 @@ function dishRow(d) {
 }
 
 function menuView() {
-  const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:18px";
+  const box = el("div", "stack loose");
   if (!menu.length) box.append(el("p", "muted", "Le menu n'est pas encore disponible. Demandez de l'aide au personnel."));
   groups.forEach((g, i) => {
     const sec = el("section", "group"); sec.id = `cat-${i}`;
@@ -76,7 +76,7 @@ function trackCats() {   // met en avant la catégorie qu'on est en train de lir
 window.addEventListener("scroll", trackCats, { passive: true });
 
 function payView() {
-  const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:14px";
+  const box = el("div", "stack");
   box.append(el("h2", "", "Votre commande"));
   const card = el("div", "card"); const ul = el("ul", "lines");
   for (const l of cartLines()) { const li = el("li"); li.append(el("span", "", `${l.qty}× ${l.name}`), el("span", "", fcfa(l.price * l.qty))); ul.append(li); }
@@ -93,7 +93,7 @@ function payView() {
     const t = el("div"); t.append(el("b", "", title), el("span", "", text)); label.append(input, t); box.append(label);
   }
   if (note) box.append(el("div", "note bad", note));
-  const go = el("button", "", `Commander · ${fcfa(cartTotal())}`); go.type = "button";
+  const go = el("button", "", `Commander pour ${fcfa(cartTotal())}`); go.type = "button";
   go.onclick = async () => {
     go.disabled = true; note = null;
     try {
@@ -135,19 +135,19 @@ function statusBlock(o) {
       s.append(el("b", "", "Paiement Mobile Money"));
       if (session.simulation) {
         s.append(el("span", "", "Mode test : aucun vrai paiement n'est fait."));
-        const sim = el("button", "", "Simuler le paiement"); sim.type = "button"; sim.style.marginTop = "10px";
+        const sim = el("button", "", "Simuler le paiement"); sim.type = "button";
         sim.onclick = async () => { sim.disabled = true; try { await call(`/api/dev/pay/${o.id}`, {}); await refreshOrders(true); } catch (e) { errors[o.id] = e.message; } render(); };
         s.append(sim);
       } else if (o.payment_started) {
         // Le client a déjà ouvert la page de paiement : on vérifie pour lui, il n'a rien à faire de plus.
         s.append(el("span", "", "Paiement en cours de vérification. Si vous avez payé, patientez quelques secondes : votre commande partira en cuisine toute seule."));
         if (o.pay_url) {
-          const again = el("a", "", "Reprendre le paiement"); again.href = o.pay_url; again.style.cssText = "display:inline-block;margin-top:10px;font-weight:600;color:var(--accent)";
+          const again = el("a", "inline-link", "Reprendre le paiement"); again.href = o.pay_url;
           s.append(el("br"), again);
         }
       } else {
         s.append(el("span", "", "Vous allez être envoyé sur la page de paiement sécurisée de votre opérateur. Votre commande partira en cuisine dès que le paiement sera confirmé."));
-        const go = el("button", "", `Payer ${fcfa(o.total)} avec Mobile Money`); go.type = "button"; go.style.marginTop = "10px";
+        const go = el("button", "", `Payer ${fcfa(o.total)} avec Mobile Money`); go.type = "button";
         go.onclick = async () => {
           go.disabled = true; errors[o.id] = null;
           try { const r = await call(`/api/orders/${o.id}/pay-mobile`, {}); if (r.pay_url) { window.location.href = r.pay_url; return; } }
@@ -170,7 +170,7 @@ function statusBlock(o) {
 }
 
 function orderCard(o) {
-  const card = el("div", "card");
+  const card = el("div", "card order");
   const head = el("div", "head"); head.append(el("b", "", `Commande n°${o.id}`), el("span", "muted small", hour(o.created_at)));
   const ul = el("ul", "lines");
   for (const l of o.lines) { const li = el("li"); li.append(el("span", "", `${l.qty}× ${l.name}`), el("span", "muted", fcfa(l.price * l.qty))); ul.append(li); }
@@ -203,7 +203,7 @@ function orderCard(o) {
 }
 
 function ordersView() {
-  const box = el("div"); box.style.cssText = "display:flex;flex-direction:column;gap:14px";
+  const box = el("div", "stack");
   box.append(el("h2", "", "Mes commandes"));
   if (note && note.ok) box.append(el("div", "note", note.text));
   if (!orders.length) {
@@ -226,7 +226,7 @@ function render() {
   const bar = $("cartbar");
   if (view === "menu" && cartCount()) {
     bar.hidden = false; bar.replaceChildren();
-    const b = el("button", "", `Voir ma commande · ${cartCount()} plat${cartCount() > 1 ? "s" : ""} · ${fcfa(cartTotal())}`); b.type = "button";
+    const b = el("button", "", `Voir ma commande (${cartCount()} plat${cartCount() > 1 ? "s" : ""}), ${fcfa(cartTotal())}`); b.type = "button";
     b.onclick = () => { view = "pay"; note = null; render(); window.scrollTo(0, 0); }; bar.append(b);
   } else bar.hidden = true;
 }

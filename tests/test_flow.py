@@ -2140,3 +2140,11 @@ def test_hot_queries_use_indexes(app):
     plan = " ".join(str(r[3]) for r in db.execute(
         "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE restaurant_id = 1 AND status = 'payee'"))
     assert "orders_by_restaurant_status" in plan
+
+
+def test_staff_screens_receive_the_restaurant_theme(app):
+    me = login(app, "mama", "awa").get("/api/me").json()
+    theme = me["restaurant"]["theme"]
+    for mode in ("light", "dark"):
+        assert {"accent", "accent_fg", "accent_soft"} <= set(theme[mode])
+    assert me["restaurant"]["color"] == theme["light"]["accent"]

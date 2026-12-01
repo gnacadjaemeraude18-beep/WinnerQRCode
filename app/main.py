@@ -440,7 +440,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         ident = identity(user["restaurant_id"]) if user["restaurant_id"] else None
         return {"name": user["name"], "role": user["role"], "must_change_password": bool(user["must_change_password"]),
                 "restaurant": {"slug": ident["slug"], "name": ident["name"], "logo": ident["logo"],
-                               "color": ident["theme"]["light"]["accent"]} if ident else None}
+                               "color": ident["theme"]["light"]["accent"], "theme": ident["theme"]} if ident else None}
 
     @app.post("/api/me/password")
     def change_own_password(body: ChangePasswordIn, request: Request, user: sqlite3.Row = Depends(user_from_cookie),
