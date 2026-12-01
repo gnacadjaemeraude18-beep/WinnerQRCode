@@ -2131,3 +2131,12 @@ def test_kitchen_double_click_does_not_skip_a_step(app):
     assert second.status_code == 409
     db = connect(app.state.db_path)
     assert db.execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0] == "en_preparation"
+
+
+def test_hot_queries_use_indexes(app):
+    db = connect(app.state.db_path)
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert {"orders_by_restaurant_status", "orders_by_device", "payments_by_order"} <= names
+    plan = " ".join(str(r[3]) for r in db.execute(
+        "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE restaurant_id = 1 AND status = 'payee'"))
+    assert "orders_by_restaurant_status" in plan

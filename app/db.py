@@ -167,6 +167,16 @@ MIGRATIONS: list[tuple[int, str]] = [
     # 3 : suppression d'un compte. La ligne est gardée (l'historique des encaissements doit rester lisible),
     # mais le compte est inutilisable pour toujours et disparaît des listes.
     (3, "ALTER TABLE users ADD COLUMN deleted_at TEXT;"),
+    # 4 : index. Cuisine, caisse, tableau de bord et historique filtrent tous par restaurant + statut/date ;
+    # sans index, chaque écran relit toute la table des commandes, et ça ralentit à mesure que l'historique grossit.
+    (4, """
+        CREATE INDEX IF NOT EXISTS orders_by_restaurant_status ON orders(restaurant_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS orders_by_device ON orders(device_id, created_at);
+        CREATE INDEX IF NOT EXISTS order_items_by_order ON order_items(order_id);
+        CREATE INDEX IF NOT EXISTS payments_by_order ON payments(order_id);
+        CREATE INDEX IF NOT EXISTS payments_by_restaurant_status ON payments(restaurant_id, status);
+        CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions(user_id);
+    """),
 ]
 
 
