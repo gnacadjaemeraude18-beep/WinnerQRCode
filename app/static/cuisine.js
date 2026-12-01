@@ -1,9 +1,10 @@
 const LABEL = { payee: "Commencer", en_preparation: "Prête", prete: "Servie" };
 const NAME = { payee: "Nouvelle", en_preparation: "En préparation", prete: "Prête" };
 
-async function advance(id, btn) {
+async function advance(id, btn, seen) {
   btn.disabled = true;
-  try { await api(`/api/kitchen/${id}/next`, { method: "POST" }); await load(); } catch (e) { btn.disabled = false; }
+  try { await api(`/api/kitchen/${id}/next?seen=${encodeURIComponent(seen)}`, { method: "POST" }); await load(); }
+  catch (e) { btn.disabled = false; await load(); }
 }
 
 async function load() {
@@ -21,7 +22,7 @@ async function load() {
     for (const l of o.lines) ul.append(el("li", "", `${l.qty}× ${l.name}`));
     card.append(ul, el("div", "muted", `Payée il y a ${minutesSince(o.paid_at)} min`));
     const b = el("button", "", LABEL[o.status]);
-    b.onclick = () => advance(o.id, b);
+    b.onclick = () => advance(o.id, b, o.status);
     card.append(b);
     grid.append(card);
   }

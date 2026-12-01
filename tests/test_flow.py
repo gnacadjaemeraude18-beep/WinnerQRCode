@@ -2119,3 +2119,15 @@ def test_huge_ids_in_urls_answer_404_never_500(app):
                          ("POST", "/api/orders/99999999999999999999/cancel")]:
         r = c.request(method, path, headers={"Origin": "http://testserver"})
         assert r.status_code in (401, 403, 404), (path, r.status_code)
+
+
+def test_kitchen_double_click_does_not_skip_a_step(app):
+    c, chef = web(app), login(app, "mama", "chef")
+    oid = order(c, "tok-mama")
+    assert c.post(f"/api/dev/pay/{oid}").json()["ok"]
+    first = chef.post(f"/api/kitchen/{oid}/next?seen=payee")
+    second = chef.post(f"/api/kitchen/{oid}/next?seen=payee")
+    assert first.status_code == 200 and first.json()["status"] == "en_preparation"
+    assert second.status_code == 409
+    db = connect(app.state.db_path)
+    assert db.execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0] == "en_preparation"

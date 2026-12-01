@@ -1341,14 +1341,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return out
 
     @app.post("/api/kitchen/{order_id}/next")
-    def advance(order_id: int, user: sqlite3.Row = Depends(require("cuisine"))):
+    def advance(order_id: int, seen: str | None = None, user: sqlite3.Row = Depends(require("cuisine"))):
+        """`seen` = l'étape que l'écran affichait. Si la commande a déjà avancé (double clic, deux écrans),
+        on répond 409 au lieu de lui faire sauter une étape."""
         o = conn.execute("SELECT status FROM orders WHERE id = ? AND restaurant_id = ?",
                          (order_id, user["restaurant_id"])).fetchone()
         if not o or o["status"] not in KITCHEN_FLOW:
             raise HTTPException(400, "Commande inexistante ou non payée")
+        if seen is not None and seen != o["status"]:
+            raise HTTPException(409, "Cette commande a déjà avancé")
         new = KITCHEN_FLOW[o["status"]]
-        conn.execute("UPDATE orders SET status=? WHERE id=?", (new, order_id))
+        cur = conn.execute("UPDATE orders SET status=? WHERE id=? AND status=?", (new, order_id, o["status"]))
         conn.commit()
+        if cur.rowcount != 1:
+            raise HTTPException(409, "Cette commande a déjà avancé")
         return {"order_id": order_id, "status": new}
 
     # --- Tableau de bord du patron -----------------------------------------
