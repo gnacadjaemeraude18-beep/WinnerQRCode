@@ -25,6 +25,18 @@ arrondies, des prix en bleu. Choisie avec l'aide de la base de recommandations d
 - Thème sombre automatique (`prefers-color-scheme`), contrastes calculés pour chacun.
 - Rayons d'arrondi : 12 px (boutons, champs), 20 px (cartes), 28 px (grand bloc), pastilles rondes.
 
+## L'écran du client
+
+Un bandeau d'accueil aux couleurs du restaurant : logo, nom, numéro de carte, une phrase selon le mode de service (à table ou
+au comptoir) et les moyens de paiement acceptés (espèces, Mobile Money si activé). Seule la barre des catégories reste collée
+en haut pendant le défilement. Un plat sans photo montre son initiale sur un dégradé de la couleur du restaurant.
+
+## La carte QR imprimable
+
+Chaque carte (page « Cartes QR ») est une carte de marque : bandeau de la couleur du restaurant avec son logo, QR code,
+« Scannez pour commander », numéro de la carte en grand. À l'impression : deux cartes par ligne, couleurs conservées
+(`print-color-adjust: exact`). Tester l'impression avec « Enregistrer en PDF ».
+
 ## Cuisine
 
 Tableau à trois colonnes (Nouvelles, En préparation, Prêtes). Le temps d'attente passe à l'ambre après 10 minutes et au

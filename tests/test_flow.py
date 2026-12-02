@@ -2169,3 +2169,37 @@ def test_every_font_the_stylesheets_ask_for_is_served(app):
 def test_fonts_are_allowed_by_the_security_policy_without_opening_it(app):
     csp = web(app).get("/r/mama/caisse").headers["content-security-policy"]
     assert "font-src 'self'" in csp and "fonts.googleapis" not in csp and "https:" not in csp
+
+
+def test_qr_code_carries_the_restaurant_logo_and_stays_readable(app):
+    import io
+    from PIL import Image
+    patron = login(app, "mama", "patron")
+    plain = patron.get("/api/cards/7/qr.png")
+    assert plain.status_code == 200 and plain.headers["content-type"] == "image/png"
+    assert _upload(patron, "/api/restaurant/logo", RED_LOGO()).status_code == 200
+    branded = patron.get("/api/cards/7/qr.png")
+    assert branded.status_code == 200 and branded.content != plain.content
+    img = Image.open(io.BytesIO(branded.content)).convert("RGB")
+    w, h = img.size
+    assert img.getpixel((w // 2, h // 2)) == (210, 40, 40)          # le logo est bien au centre
+    # la part de surface prise par le logo reste très en deçà de ce que la correction d'erreur absorbe
+    from app.images import LOGO_SHARE
+    assert LOGO_SHARE ** 2 < 0.06
+    # un restaurant ne voit jamais le QR code d'un autre, ni son logo
+    other = login(app, "bobo", "patron")
+    assert other.get("/api/cards/7/qr.png").content != branded.content
+
+
+def test_qr_code_with_logo_can_still_be_scanned():
+    """Lecture réelle par un décodeur indépendant, y compris après réduction et flou (photo de téléphone)."""
+    cv2 = pytest.importorskip("cv2")
+    import io
+    import numpy as np
+    from app.images import qr_png
+    url = "https://commande.exemple.com/c/Zk3jQ9vLw2nXr8sTb1YdHc4PfA7mEu5Gq0IoVt6KyN"
+    for logo in (RED_LOGO(), _img(shape=(0, 0, 0)), _img("PNG", (400, 160), (20, 60, 160)), None, b"pas une image"):
+        arr = cv2.imdecode(np.frombuffer(qr_png(url, logo), np.uint8), cv2.IMREAD_COLOR)
+        small = cv2.GaussianBlur(cv2.resize(arr, None, fx=0.4, fy=0.4, interpolation=cv2.INTER_AREA), (3, 3), 0)
+        for image in (arr, small):
+            assert cv2.QRCodeDetector().detectAndDecode(image)[0] == url

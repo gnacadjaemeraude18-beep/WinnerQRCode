@@ -74,7 +74,7 @@ let activeCat = 0;
 function trackCats() {   // met en avant la catégorie qu'on est en train de lire
   if (view !== "menu" || groups.length < 2) return;
   let cur = 0;
-  groups.forEach((_, i) => { const e = document.getElementById(`cat-${i}`); if (e && e.getBoundingClientRect().top < 160) cur = i; });
+  groups.forEach((_, i) => { const e = document.getElementById(`cat-${i}`); if (e && e.getBoundingClientRect().top < 110) cur = i; });
   if (cur !== activeCat) { activeCat = cur; renderCats(); const b = $("cats").children[cur]; if (b && b.scrollIntoView) b.scrollIntoView({ inline: "center", block: "nearest", behavior: REDUCED() ? "auto" : "smooth" }); }
 }
 window.addEventListener("scroll", trackCats, { passive: true });
@@ -269,6 +269,8 @@ function fatal(text) { $("main").replaceChildren(el("p", "center", text)); }
   catch (e) { fatal("Scannez de nouveau le QR code de votre carte pour commander."); return; }
   $("restaurant").textContent = session.restaurant; $("card").textContent = `Carte ${session.card}`; document.title = session.restaurant;
   applyTheme(session.theme);
+  $("welcome").textContent = session.service_mode === "comptoir" ? "Commandez ici, puis récupérez votre commande au comptoir." : "Commandez depuis votre table : on vous apporte tout.";
+  for (const label of ["Espèces", ...(session.mobile_money ? ["Mobile Money"] : [])]) $("accepts").append(el("li", "", label));
   if (session.logo) { const l = $("logo"); l.src = session.logo; l.hidden = false; }
   try { const [m, o] = await Promise.all([call("/api/client/menu"), call("/api/my-orders")]); groups = m.categories; orders = o; menu = groups.flatMap((g) => g.items); }
   catch (e) { fatal(e.message); return; }

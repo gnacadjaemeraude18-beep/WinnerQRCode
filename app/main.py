@@ -6,7 +6,6 @@ envoyé par le navigateur.
 """
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -20,13 +19,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-import qrcode
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Header, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .images import BadImage, clean_logo, clean_photo
+from .images import BadImage, clean_logo, clean_photo, qr_png
 from .payments import CURRENCY, FedaPay, KeyRefused, PaymentError
 from .secrets_box import SecretsBox, generate_key
 from .theme import DEFAULT_COLOR, make_theme, normalize_color
@@ -773,9 +771,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not card:
             raise HTTPException(404, "Carte inconnue")
         base = os.getenv("BASE_URL") or str(request.base_url)
-        buf = io.BytesIO()
-        qrcode.make(f"{base.rstrip('/')}/c/{card['token']}").save(buf, format="PNG")
-        return Response(buf.getvalue(), media_type="image/png")
+        logo = conn.execute("SELECT logo FROM restaurants WHERE id = ?", (actor["restaurant_id"],)).fetchone()["logo"]
+        return Response(qr_png(f"{base.rstrip('/')}/c/{card['token']}", logo), media_type="image/png")
 
     def new_code() -> str:
         return "".join(secrets.choice(CODE_ALPHABET) for _ in range(4))

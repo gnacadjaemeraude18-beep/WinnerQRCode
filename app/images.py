@@ -4,7 +4,7 @@ L'image est relue, vérifiée, redimensionnée puis ré-encodée : ça supprime 
 import colorsys
 import io
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 Image.MAX_IMAGE_PIXELS = 30_000_000  # protège contre les images « bombes » (immenses une fois décompressées)
 MAX_UPLOAD = 5_000_000
@@ -29,6 +29,38 @@ def _open(data: bytes) -> Image.Image:
     if fmt not in ALLOWED:
         raise BadImage("Format refusé : utilisez un fichier PNG, JPEG ou WebP")
     return ImageOps.exif_transpose(im)
+
+
+LOGO_SHARE = 0.19   # largeur du logo, en part de celle du QR code : ~4 % de la surface, très en deçà de ce que la correction d'erreur absorbe
+
+
+def qr_png(url: str, logo: bytes | None = None) -> bytes:
+    """QR code en PNG. Avec un logo : correction d'erreur maximale (niveau H : jusqu'à ~30 % du code peut être illisible
+    sans empêcher la lecture) et un logo discret, sur une pastille blanche, au centre. Sans logo, ou si le logo
+    est illisible : un QR code classique."""
+    import qrcode
+    from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_M
+    mark = None
+    if logo:
+        try:
+            mark = _open(logo).convert("RGBA")
+        except (BadImage, OSError, ValueError):
+            mark = None
+    qr = qrcode.QRCode(error_correction=ERROR_CORRECT_H if mark else ERROR_CORRECT_M, box_size=10, border=4)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+    if mark:
+        side = int(img.width * LOGO_SHARE)
+        mark.thumbnail((side, side))
+        pad = max(6, side // 8)
+        badge = Image.new("RGBA", (mark.width + 2 * pad, mark.height + 2 * pad), (0, 0, 0, 0))
+        ImageDraw.Draw(badge).rounded_rectangle((0, 0, badge.width - 1, badge.height - 1), radius=pad * 2, fill="white")
+        badge.alpha_composite(mark, (pad, pad))
+        img.alpha_composite(badge, ((img.width - badge.width) // 2, (img.height - badge.height) // 2))
+    out = io.BytesIO()
+    img.convert("RGB").save(out, format="PNG")
+    return out.getvalue()
 
 
 def dominant_color(im: Image.Image) -> str | None:
