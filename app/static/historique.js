@@ -42,7 +42,7 @@ async function showDay(day) {
     t.append(tr);
   }
   const wrap = el("div", "scroll"); wrap.append(t); card.append(wrap); box.append(card);
-  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  box.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "nearest" });
 }
 
 async function load() {

@@ -31,8 +31,8 @@ function render() {
 
   const form = el("form", "card"); form.append(el("h2", "", "Votre compte de paiement"));
   const grid = el("div", "fields roomy");
-  const prov = el("select", "field"); for (const p of st.providers) prov.append(new Option(LABEL[p] || p, p)); prov.value = st.provider || st.providers[0];
-  const mode = el("select", "field"); mode.append(new Option("Test (aucun vrai argent)", "sandbox"), new Option("Réel", "live")); mode.value = st.mode || "sandbox";
+  const prov = el("select", "field"); prov.setAttribute("aria-label", "Service de paiement"); for (const p of st.providers) prov.append(new Option(LABEL[p] || p, p)); prov.value = st.provider || st.providers[0];
+  const mode = el("select", "field"); mode.setAttribute("aria-label", "Mode : test ou réel"); mode.append(new Option("Test (aucun vrai argent)", "sandbox"), new Option("Réel", "live")); mode.value = st.mode || "sandbox";
   const key = el("input", "field"); key.type = "password"; key.autocomplete = "off"; key.spellcheck = false; key.pattern = "\\S{16,200}"; key.title = "Collez la clé secrète de votre compte, sans espaces";
   key.placeholder = st.key_unreadable ? "Collez à nouveau votre clé secrète" : st.configured ? `Clé enregistrée (…${st.key_hint}). Laissez vide pour la garder` : "Clé secrète de votre compte de paiement";
   key.className = "field wide";

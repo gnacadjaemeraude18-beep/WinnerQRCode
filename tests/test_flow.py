@@ -2148,3 +2148,24 @@ def test_staff_screens_receive_the_restaurant_theme(app):
     for mode in ("light", "dark"):
         assert {"accent", "accent_fg", "accent_soft"} <= set(theme[mode])
     assert me["restaurant"]["color"] == theme["light"]["accent"]
+
+
+def test_every_font_the_stylesheets_ask_for_is_served(app):
+    """Une faute de frappe dans un url(...) donnerait des polices de repli sans qu'aucune erreur ne se voie."""
+    import pathlib, re
+    static = pathlib.Path(__file__).resolve().parent.parent / "app" / "static"
+    c = web(app)
+    wanted = set()
+    for css in static.glob("*.css"):
+        wanted |= set(re.findall(r"url\(\"?(/static/[^)\"]+)\"?\)", css.read_text(encoding="utf-8")))
+    assert any("bricolage" in w for w in wanted) and any("dm-sans" in w for w in wanted)
+    for url in sorted(wanted):
+        r = c.get(url)
+        assert r.status_code == 200, url
+        assert "font/woff2" in r.headers["content-type"], (url, r.headers["content-type"])
+    assert len(list(static.glob("fonts/LICENSE-*.txt"))) == 2       # la licence libre des polices reste livrée avec elles
+
+
+def test_fonts_are_allowed_by_the_security_policy_without_opening_it(app):
+    csp = web(app).get("/r/mama/caisse").headers["content-security-policy"]
+    assert "font-src 'self'" in csp and "fonts.googleapis" not in csp and "https:" not in csp

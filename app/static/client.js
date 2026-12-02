@@ -2,6 +2,7 @@
 // Écran du client : menu → paiement → suivi. Tout passe par l'API ; aucun compte, la carte scannée suffit.
 
 const $ = (id) => document.getElementById(id);
+const REDUCED = () => matchMedia("(prefers-reduced-motion: reduce)").matches;   // le défilement doux respecte ce réglage
 const fcfa = (n) => n.toLocaleString("fr-FR") + " F";
 const hour = (utc) => new Date(utc.replace(" ", "T") + "Z").toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
@@ -31,16 +32,19 @@ function setCart(id, delta) { cart[id] = Math.max(0, Math.min(20, (cart[id] || 0
 // ---------- écrans ----------
 function dishRow(d) {
     const row = el("div", "dish");
-    if (d.photo) { const p = el("img", "pic"); p.src = d.photo; p.alt = ""; p.loading = "lazy"; row.append(p); }
+    if (d.photo) { const p = el("img", "pic"); p.src = d.photo; p.alt = ""; p.width = 92; p.height = 92; p.loading = "lazy"; row.append(p); }
+    else { const ph = el("div", "pic ph", d.name.trim().charAt(0).toUpperCase()); ph.setAttribute("aria-hidden", "true"); row.append(ph); }
     const info = el("div", "info"); info.append(el("div", "name", d.name));
     if (d.description) info.append(el("div", "desc", d.description));
-    info.append(el("div", "price", fcfa(d.price))); row.append(info);
-    const st = el("div", "stepper");
-    const minus = el("button", "ghost", "−"); minus.type = "button"; minus.setAttribute("aria-label", `Retirer ${d.name}`);
-    minus.disabled = !cart[d.id]; minus.onclick = () => setCart(d.id, -1);
+    const foot = el("div", "foot"), st = el("div", "stepper");
     const plus = el("button", "", "+"); plus.type = "button"; plus.setAttribute("aria-label", `Ajouter ${d.name}`); plus.onclick = () => setCart(d.id, 1);
-    st.append(minus, el("span", "qty", String(cart[d.id] || 0)), plus);
-    row.append(st); return row;
+    if (cart[d.id]) {   // tant que le plat n'est pas choisi, un seul bouton : « + »
+      const minus = el("button", "ghost", "−"); minus.type = "button"; minus.setAttribute("aria-label", `Retirer ${d.name}`); minus.onclick = () => setCart(d.id, -1);
+      st.append(minus, el("span", "qty", String(cart[d.id])));
+    }
+    st.append(plus);
+    foot.append(el("div", "price", fcfa(d.price)), st); info.append(foot); row.append(info);
+    return row;
 }
 
 function menuView() {
@@ -62,7 +66,7 @@ function renderCats() {
   bar.hidden = false; bar.replaceChildren();
   groups.forEach((g, i) => {
     const b = el("button", "", g.name || "Menu"); b.type = "button"; b.dataset.i = i; b.setAttribute("aria-current", i === activeCat ? "true" : "false");
-    b.onclick = () => { activeCat = i; document.getElementById(`cat-${i}`).scrollIntoView({ behavior: "smooth", block: "start" }); renderCats(); };
+    b.onclick = () => { activeCat = i; document.getElementById(`cat-${i}`).scrollIntoView({ behavior: REDUCED() ? "auto" : "smooth", block: "start" }); renderCats(); };
     bar.append(b);
   });
 }
@@ -71,7 +75,7 @@ function trackCats() {   // met en avant la catégorie qu'on est en train de lir
   if (view !== "menu" || groups.length < 2) return;
   let cur = 0;
   groups.forEach((_, i) => { const e = document.getElementById(`cat-${i}`); if (e && e.getBoundingClientRect().top < 160) cur = i; });
-  if (cur !== activeCat) { activeCat = cur; renderCats(); const b = $("cats").children[cur]; if (b && b.scrollIntoView) b.scrollIntoView({ inline: "center", block: "nearest" }); }
+  if (cur !== activeCat) { activeCat = cur; renderCats(); const b = $("cats").children[cur]; if (b && b.scrollIntoView) b.scrollIntoView({ inline: "center", block: "nearest", behavior: REDUCED() ? "auto" : "smooth" }); }
 }
 window.addEventListener("scroll", trackCats, { passive: true });
 
@@ -226,7 +230,10 @@ function render() {
   const bar = $("cartbar");
   if (view === "menu" && cartCount()) {
     bar.hidden = false; bar.replaceChildren();
-    const b = el("button", "", `Voir ma commande (${cartCount()} plat${cartCount() > 1 ? "s" : ""}), ${fcfa(cartTotal())}`); b.type = "button";
+    const b = el("button"); b.type = "button";
+    const cnt = el("span", "cnt", String(cartCount())); cnt.setAttribute("aria-hidden", "true");
+    b.append(cnt, el("span", "", "Voir ma commande"), el("span", "tot", fcfa(cartTotal())));
+    b.setAttribute("aria-label", `Voir ma commande, ${cartCount()} plat${cartCount() > 1 ? "s" : ""}, ${fcfa(cartTotal())}`);
     b.onclick = () => { view = "pay"; note = null; render(); window.scrollTo(0, 0); }; bar.append(b);
   } else bar.hidden = true;
 }

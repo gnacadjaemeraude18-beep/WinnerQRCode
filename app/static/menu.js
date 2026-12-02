@@ -9,7 +9,7 @@ async function act(fn, ok) {
 }
 function field(tag, attrs = {}) { const e = el(tag, "field"); Object.assign(e, attrs); return e; }
 function categorySelect(value) {
-  const s = field("select"); s.append(new Option("Sans catégorie", ""));
+  const s = field("select"); s.setAttribute("aria-label", "Catégorie"); s.append(new Option("Sans catégorie", ""));
   for (const c of cats) s.append(new Option(c.name, c.id)); s.value = value === null || value === undefined ? "" : String(value); return s;
 }
 
@@ -22,7 +22,7 @@ function categoriesCard() {
   card.append(add);
   cats.forEach((c, i) => {
     const row = el("div", "chips");
-    const n = field("input", { value: c.name, maxLength: 40 }); n.classList.add("grow");
+    const n = field("input", { value: c.name, maxLength: 40 }); n.classList.add("grow"); n.setAttribute("aria-label", `Nom de la catégorie ${c.name}`);
     const move = (d) => { const ids = cats.map((x) => x.id); [ids[i], ids[i + d]] = [ids[i + d], ids[i]]; act(() => send("/api/menu/categories/order", "PUT", { ids }), "Ordre enregistré"); };
     const up = el("button", "small", "↑"); up.type = "button"; up.disabled = i === 0; up.setAttribute("aria-label", "Monter"); up.onclick = () => move(-1);
     const down = el("button", "small", "↓"); down.type = "button"; down.disabled = i === cats.length - 1; down.setAttribute("aria-label", "Descendre"); down.onclick = () => move(1);
@@ -61,6 +61,7 @@ function itemCard(it) {
 
   const right = el("div", "fields");
   const name = field("input", { value: it.name, maxLength: 80 }); const price = field("input", { type: "number", min: 0, value: it.price });
+  name.setAttribute("aria-label", `Nom du plat ${it.name}`); price.setAttribute("aria-label", `Prix de ${it.name}, en francs`);
   const cat = categorySelect(it.category_id);
   const desc = field("textarea", { value: it.description, maxLength: 200, rows: 2, placeholder: "Description (facultatif)" }); desc.className = "field wide";
   const save = el("button", "small", "Enregistrer"); save.type = "button";

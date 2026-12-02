@@ -19,7 +19,7 @@ function newAccountForm() {
   card.append(el("p", "muted", "Le système génère un mot de passe provisoire, affiché une seule fois. Vous le transmettez à la personne, qui le remplace dès sa première connexion : vous ne connaîtrez jamais son vrai mot de passe."));
   const form = el("form", "fields");
   const name = el("input", "field"); name.placeholder = "Nom (ex : awa)"; name.required = true; name.autocomplete = "off"; name.minLength = 2;
-  const role = el("select", "field"); for (const [v, l] of Object.entries(ROLES)) role.append(new Option(l, v));
+  const role = el("select", "field"); role.setAttribute("aria-label", "Rôle"); for (const [v, l] of Object.entries(ROLES)) role.append(new Option(l, v));
   form.append(name, role, el("button", "", "Créer le compte"));
   form.onsubmit = async (e) => {
     e.preventDefault();

@@ -23,7 +23,7 @@ function buildShell() {
   const d = document.body.dataset;
   const bar = el("header", "bar"), row = el("div", "bar-row");
   const brand = el("div", "brand"), logo = el("img"); logo.alt = ""; logo.hidden = true; logo.id = "brand-logo";
-  const name = el("span", "", SLUG ? SLUG : "Plateforme"); name.id = "brand-name";
+  const name = el("span", "", SLUG ? SLUG : "Plateforme"); name.id = "brand-name"; name.translate = false;
   brand.append(logo, name);
   const user = el("details", "user"); user.id = "who"; user.hidden = true;
   row.append(brand, user); bar.append(row);
@@ -36,16 +36,22 @@ function buildShell() {
   }
   const head = el("div", "pagehead"); head.append(el("h1", "", d.title || document.title));
   if (d.live) { const live = el("span", "live"); const dot = el("span", "dot"); dot.id = "dot"; const info = el("span"); info.id = "info"; live.append(dot, info); head.append(live); }
-  document.body.prepend(bar, head);
+  const skip = el("a", "skip", "Aller au contenu"); skip.href = "#main";
+  document.body.prepend(skip, bar, head);
 }
 
 // La couleur du restaurant, déjà vérifiée côté serveur pour les contrastes (clair et sombre).
+function setTheme(theme) {
+  const vars = (k) => `--accent:${k.accent};--accent-fg:${k.accent_fg};--accent-soft:${k.accent_soft};`;
+  let st = document.getElementById("brand-style");
+  if (!st) { st = el("style"); st.id = "brand-style"; document.head.append(st); }
+  st.textContent = `:root{${vars(theme.light)}}@media (prefers-color-scheme: dark){:root{${vars(theme.dark)}}}`;
+}
 function applyBrand(me) {
   const r = me.restaurant;
   if (r && r.theme) {
-    const vars = (k) => `--accent:${k.accent};--accent-fg:${k.accent_fg};--accent-soft:${k.accent_soft};`;
-    const st = el("style"); st.textContent = `:root{${vars(r.theme.light)}}@media (prefers-color-scheme: dark){:root{${vars(r.theme.dark)}}}`;
-    document.head.append(st);
+    setTheme(r.theme);
+    try { localStorage.setItem("brand:" + SLUG, JSON.stringify(r.theme)); } catch (e) { /* stockage indisponible : sans importance */ }
   }
   document.getElementById("brand-name").textContent = r ? r.name : "Plateforme";
   if (r && r.logo) { const i = document.getElementById("brand-logo"); i.src = r.logo; i.hidden = false; }
@@ -55,8 +61,8 @@ function applyBrand(me) {
 function showLogin(message) {
   if (document.querySelector(".overlay")) return;
   const o = el("div", "overlay"), f = el("form");
-  const n = el("input"); n.id = "n"; n.placeholder = "Nom"; n.autocomplete = "username"; n.autofocus = true; n.required = true;
-  const p = el("input"); p.id = "p"; p.type = "password"; p.placeholder = "Mot de passe"; p.autocomplete = "current-password"; p.required = true;
+  const n = el("input"); n.id = "n"; n.placeholder = "Nom"; n.name = "username"; n.autocomplete = "username"; n.required = true;
+  const p = el("input"); p.id = "p"; p.name = "password"; p.type = "password"; p.placeholder = "Mot de passe"; p.autocomplete = "current-password"; p.required = true;
   const err = el("div", "err", message || ""); err.id = "err"; err.setAttribute("role", "alert");
   const rest = el("div", "muted", SLUG ? `Restaurant : ${SLUG}` : "Administration de la plateforme"); rest.id = "rest";
   f.append(el("h1", "", "Connexion"), rest, n, p, err, el("button", "", "Entrer"));
@@ -67,7 +73,8 @@ function showLogin(message) {
     if (r.ok) location.reload();
     else err.textContent = (await r.json().catch(() => ({}))).detail || "Connexion impossible. Réessayez.";
   };
-  o.append(f); document.body.append(o); n.focus();
+  o.append(f); document.body.append(o);
+  if (matchMedia("(pointer: fine)").matches) n.focus();   // pas sur téléphone : le clavier s'ouvrirait tout seul
 }
 
 async function api(path, opts = {}) {
@@ -156,4 +163,17 @@ async function poll(fn, ms = 3000) {
   tick(); setInterval(tick, ms);
 }
 
+// Tout champ sans étiquette visible prend son texte d'aide comme nom accessible (lecteurs d'écran).
+function labelFields(root) {
+  if (!root.querySelectorAll) return;
+  const fields = root.matches && root.matches("input,textarea,select") ? [root] : [...root.querySelectorAll("input,textarea,select")];
+  for (const f of fields) {
+    if (["hidden", "checkbox", "radio", "file", "submit"].includes(f.type) || f.getAttribute("aria-label") || f.closest("label")) continue;
+    const text = f.placeholder || f.title; if (text) f.setAttribute("aria-label", text);
+  }
+}
+new MutationObserver((muts) => { for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) labelFields(n); }).observe(document.body, { childList: true, subtree: true });
+
+// Les couleurs du restaurant, mémorisées après la première connexion : l'écran de connexion est déjà à ses couleurs.
+try { const saved = JSON.parse(localStorage.getItem("brand:" + SLUG) || "null"); if (saved && saved.light && saved.dark) setTheme(saved); } catch (e) { /* rien de mémorisé */ }
 buildShell();
