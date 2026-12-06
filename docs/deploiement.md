@@ -88,7 +88,7 @@ l'application ne démarre pas. Elle refuse aussi de tourner sur une base plus r�
 
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `ENV` | `prod` en production : cookies sécurisés, HSTS, documentation d'API masquée, pas de paiement simulé | `dev` |
+| `ENV` | `prod` en production : cookies sécurisés, HSTS, documentation d'API masquée, pas de paiement simulé. L'application refuse de démarrer si `ENV` vaut `dev` et que `BASE_URL` est en https : mettez `ENV=prod`, ou retirez `BASE_URL` | `dev` |
 | `BASE_URL` | Adresse publique en https, inscrite dans les QR codes | obligatoire en `prod` |
 | `SECRETS_KEY` | Clé qui chiffre les clés de paiement des restaurants | obligatoire en `prod` |
 | `DB_PATH` | Fichier de la base | `winnerqr.db` (`/data/winnerqr.db` dans Docker) |

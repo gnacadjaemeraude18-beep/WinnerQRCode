@@ -70,7 +70,7 @@ pytest                                           # toute la suite de tests
 | `BASE_URL` | Adresse publique inscrite dans les QR codes | adresse de la requête |
 | `PAYMENT_SECRET` | Secret de signature du webhook de paiement | `dev-payment-secret` (**à changer**) |
 | `TZ_OFFSET_HOURS` | Décalage horaire pour « le jour » (Bénin = UTC+1) | `1` |
-| `ENV` | `dev` active le paiement simulé ; **mettre `prod` en production** (cookies sécurisés, HSTS, API masquée) | `dev` |
+| `ENV` | `dev` active le paiement simulé ; **mettre `prod` en production** (cookies sécurisés, HSTS, API masquée). Refus de démarrer si `ENV=dev` et `BASE_URL` en https | `dev` |
 | `SECRETS_KEY` | Chiffre les clés de paiement des restaurants (`python -m tools.make_secrets_key`) ; **obligatoire en `prod`** | — |
 | `MOBILE_MONEY_ENABLED` | Interrupteur général du paiement en ligne : `1` seulement une fois FedaPay validé en sandbox | `1` en `dev`, `0` sinon |
 | `TRIAL_DAYS` | Essai offert à un nouveau restaurant | `30` |

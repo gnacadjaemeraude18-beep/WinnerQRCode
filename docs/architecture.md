@@ -68,7 +68,7 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 
 `cash_received` passe à vrai quand le caissier a pris les espèces : c'est le signal pour afficher la zone de saisie du code. L'écran du client (`app/static/client.*`) interroge `/api/my-orders` toutes les 3 secondes.
 
-**Protections côté client** : 3 commandes non payées au plus par téléphone, 10 commandes par 10 minutes au plus, cookies `HttpOnly` et `Secure` en production, et suppression des commandes jamais payées ni encaissées après `STALE_HOURS`. Le Mobile Money n'est proposé que si `MOBILE_MONEY_ENABLED=1` (par défaut seulement en `dev`) : tant que le vrai paiement n'est pas branché, il est refusé côté serveur et caché côté écran.
+**Protections côté client** : 3 commandes non payées au plus par téléphone, 10 commandes par 10 minutes au plus par téléphone et 30 par adresse IP, 20 commandes non payées de moins d'une heure par carte, cookies `HttpOnly` et `Secure` en production, et suppression des commandes jamais payées ni encaissées après `STALE_HOURS`. Le Mobile Money n'est proposé que si `MOBILE_MONEY_ENABLED=1` (par défaut seulement en `dev`) : tant que le vrai paiement n'est pas branché, il est refusé côté serveur et caché côté écran.
 
 **Identité et menu (patron)**
 

@@ -46,14 +46,28 @@ Chaque protection ci-dessous est vérifiée par un test automatique (`pytest`), 
 | Rejeu d'une notification | Sans effet : le règlement est idempotent |
 | Vol de la base de données | Les clés de paiement y sont **chiffrées** ; la clé de chiffrement est hors de la base |
 | Caissier qui valide sans argent | Le client doit taper le code que le caissier lui donne ; l'encaissement n'est crédité qu'à cette saisie ; chaque encaissement porte le nom du caissier |
-| Commandes en attente de paiement envoyées en masse (en changeant de cookie) | 3 par téléphone, 50 par carte et 500 par restaurant ; elles disparaissent d'elles-mêmes après `STALE_HOURS` |
+| Commandes en attente de paiement envoyées en masse (en changeant de cookie) | 3 par téléphone, 20 par carte (seules comptent celles de la dernière heure : un blocage dure au plus une heure) et 500 par restaurant ; 30 commandes en 10 minutes par adresse IP, tous cookies confondus (seuil large : le wifi d'un restaurant partage une adresse). Les commandes jamais encaissées disparaissent après `STALE_HOURS` |
+| Commande encaissée en espèces dont le client n'a jamais tapé le code | Jamais supprimée : l'argent a été pris et le patron en est alerté. Elle ne compte plus dans le plafond de la carte au bout d'une heure |
 | Paiement en ligne reçu deux fois en même temps (notification + suivi du client) | Le paiement est réservé (`created` vers `paid`) dans la même transaction que le règlement de la commande : le second appel ne peut rien écraser |
 | Code d'encaissement tapé juste après l'annulation de l'encaissement | Le règlement en espèces exige que l'encaissement soit encore en place |
 | Identifiant géant dans une URL (`/api/orders/9999…`) | Réponse 404 (un nombre trop grand pour la base ne correspond à rien) ; dans un corps de requête : 422 |
 | Devinette du code d'encaissement | 5 essais par commande, puis nouveau code ; unique parmi les commandes en attente |
 | L'argent passe par la plateforme | **Non** : il va directement sur le compte de paiement de chaque restaurant |
+| Plat à 0 FCFA ou commande au total nul | Le prix d'un plat doit être d'au moins 1 FCFA (création et modification). Une commande dont le total est nul est refusée (cas d'un ancien plat gratuit) : aucun montant nul ne part vers le service de paiement |
+| Serveur public resté en `ENV=dev` (paiement simulé ouvert à tous) | L'application refuse de démarrer si `ENV` vaut `dev` et que `BASE_URL` est une adresse https. Mettez `ENV=prod`, ou retirez `BASE_URL` |
+| Deux clics simultanés sur « Payer » ouvrant deux paiements chez le service | Le serveur réserve d'abord une ligne de paiement (sans adresse) dans une transaction verrouillée ; une requête concurrente reçoit « paiement en cours d'ouverture » (409). Une réservation échouée est supprimée ; une réservation de plus de 2 minutes est jugée abandonnée. Une réservation n'est jamais vérifiée ni réglée comme un paiement |
+| Réservation de paiement orpheline (processus arrêté entre la réservation et l'appel au service) | Une réservation sans adresse de paiement de plus de 2 minutes ne compte plus comme « paiement en cours » pour l'annulation, la suppression des réglages de paiement et la suppression d'un restaurant. Une ligne avec adresse de paiement compte toujours (30 minutes) |
+| Appels répétés à « Payer » quand le service de paiement échoue (chaque appel occupe un fil jusqu'à 8 s) | 5 échecs de création en 10 minutes par commande, puis réponse 429 « payez en espèces ». Compteur en mémoire, nettoyé comme les autres |
+| Annulation et paiement simultanés | L'annulation vérifie l'absence de paiement et supprime la commande dans une seule transaction verrouillée ; « Payer » relit le statut de la commande sous le même verrou. Toute erreur inattendue à l'ouverture d'un paiement libère la réservation et renvoie un message clair (502), sans détail interne |
 
 ## Ce qui reste à votre charge, et ce qui n'est pas couvert
+
+- **Verrou de compte** : 20 échecs de connexion en 10 minutes sur un compte le bloquent pour toutes les adresses. Un
+  attaquant peut donc gêner un compte précis pendant 10 minutes. C'est un compromis décidé (il empêche de deviner un mot de passe).
+- **`ENV=dev` sans `BASE_URL`** : l'application démarre et propose le paiement simulé. Cette combinaison ne doit jamais
+  servir sur un serveur public ; le refus de démarrer ne couvre que le cas où `BASE_URL` est une adresse https.
+- **Adresse IP derrière un relais** : les plafonds par adresse utilisent l'adresse vue par l'application. Derrière un
+  relais (nginx, etc.), configurez-le pour que cette adresse soit celle du client, sinon tous les clients en partagent une.
 
 - **Le serveur lui-même** : mises à jour du système, pare-feu, accès SSH par clé. Rien ici ne s'en occupe.
 - **Les sauvegardes hors du serveur** et **la garde de `SECRETS_KEY`** (voir `docs/deploiement.md`).
