@@ -134,8 +134,8 @@ def test_script_in_a_dish_name_is_stored_as_text_and_limits_hold(app):
     r = patron.post("/api/menu/items", json={"name": "<script>alert(1)</script>", "price": 1000})
     assert r.status_code == 200
     assert "<script>" in str(patron.get("/api/menu/items").json())   # stocké tel quel, affiché par textContent
-    assert patron.post("/api/menu/items", json={"name": "a", "price": 0}).status_code == 200   # limites basses acceptées
-    for body in ({"name": "a" * 10_000, "price": 1000}, {"name": "ok", "price": -5},
+    assert patron.post("/api/menu/items", json={"name": "a", "price": 1}).status_code == 200   # limite basse acceptée : 1 FCFA
+    for body in ({"name": "a" * 10_000, "price": 1000}, {"name": "ok", "price": -5}, {"name": "ok", "price": 0},
                  {"name": "", "price": 100}, {"name": "ok", "price": 10**30}):
         assert patron.post("/api/menu/items", json=body).status_code in (400, 422), body
 
@@ -181,17 +181,29 @@ def _has(d, table):
     return d.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone() is not None
 
 
-def test_free_dish_does_not_open_a_zero_amount_mobile_money_payment(app):
-    # montant 0 : ne doit ni planter ni envoyer une commande en cuisine sans paiement vérifié
+def test_free_dish_is_refused_and_a_zero_total_never_reaches_the_payment_service(app):
+    # Règle décidée : le prix 0 est interdit (création et modification), et une commande au total nul est refusée
+    # même si un ancien plat à 0 FCFA est déjà en base. Aucun montant nul ne part vers le service de paiement.
     patron = login(app, "mama", "patron")
-    iid = patron.post("/api/menu/items", json={"name": "Eau", "price": 0}).json().get("id")
+    r = patron.post("/api/menu/items", json={"name": "Eau", "price": 0})
+    assert r.status_code == 422 and "au moins 1 FCFA" in str(r.json())
+    ok = patron.post("/api/menu/items", json={"name": "Eau", "price": 100}).json()["id"]
+    assert patron.patch(f"/api/menu/items/{ok}", json={"price": 0}).status_code == 422
+    assert patron.get("/api/menu/items").json() and all(i["price"] >= 1 for i in patron.get("/api/menu/items").json())
+    d = connect(app.state.db_path)
+    d.execute("UPDATE menu_items SET price = 0 WHERE id = ?", (ok,)); d.commit()   # ancien plat gratuit déjà en base
     c = web(app)
     c.get("/c/tok-mama")
-    r = TestClient(app, raise_server_exceptions=False)
-    r.cookies.update(c.cookies)
-    resp = r.post("/api/orders", json={"lines": [{"item_id": iid, "qty": 1}], "payment": "mobile_money"})
-    assert resp.status_code < 500
+    for pay in ("mobile_money", "cash"):
+        resp = c.post("/api/orders", json={"lines": [{"item_id": ok, "qty": 1}], "payment": pay})
+        assert resp.status_code == 400 and "total" in resp.json()["detail"], pay
+    assert d.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
     assert login(app, "mama", "chef").get("/api/kitchen").json() == []
+
+
+def test_demo_menu_has_no_free_dish():
+    from app.db import DEMO_MENU
+    assert all(p >= 1 for _, p in DEMO_MENU)
 
 
 # --- Développeur : verrouillage des comptes, compteurs en mémoire, concurrence --------------------------------
@@ -475,3 +487,304 @@ def test_migration_4_on_a_version_3_database_keeps_the_data_and_adds_the_indexes
         assert [tuple(r) for r in migrated.execute(f"SELECT * FROM {t}")] == rows, t
     assert any(f.startswith("v3.db.avant-migration-4-") for f in __import__("os").listdir(tmp_path))   # copie de sécurité faite
     assert sqlite3.connect(p).execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+# --- Développeur (suite de la revue) : ENV/BASE_URL, course sur pay-mobile, plafond par carte ---------------
+
+def test_dev_mode_with_an_https_base_url_refuses_to_start(tmp_path, monkeypatch):
+    import pytest
+    from app.main import create_app
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("BASE_URL", "https://commande.exemple.com")
+    with pytest.raises(RuntimeError) as e:
+        create_app(str(tmp_path / "a.db"))
+    assert "ENV=prod" in str(e.value) and "BASE_URL" in str(e.value)
+    monkeypatch.delenv("ENV")                                      # ENV absent = dev par défaut : même refus
+    with pytest.raises(RuntimeError):
+        create_app(str(tmp_path / "b.db"))
+
+
+def test_legitimate_startups_still_work(tmp_path, monkeypatch):
+    from app.main import create_app
+    from app.secrets_box import generate_key
+    monkeypatch.delenv("BASE_URL", raising=False)
+    monkeypatch.setenv("ENV", "dev")
+    assert create_app(str(tmp_path / "a.db")).state.dev_mode is True            # dev sans BASE_URL
+    monkeypatch.setenv("BASE_URL", "http://localhost:8000")
+    assert create_app(str(tmp_path / "b.db")).state.dev_mode is True            # dev en http
+    monkeypatch.setenv("ENV", "prod")
+    monkeypatch.setenv("BASE_URL", "https://commande.exemple.com")
+    monkeypatch.setenv("SECRETS_KEY", generate_key())
+    assert create_app(str(tmp_path / "c.db")).state.dev_mode is False           # prod en https
+
+
+def test_the_default_card_cap_is_20():
+    import app.main as m
+    assert m.MAX_PENDING_PER_CARD == 20 and m.MAX_PENDING_PER_RESTAURANT == 500
+
+
+def _slow_fake(fake, delay=0.6):
+    import time
+    original = fake.create_charge
+
+    def slow(*a, **k):
+        time.sleep(delay)   # laisse à la requête concurrente le temps d'arriver pendant l'appel au service
+        return original(*a, **k)
+    fake.create_charge = slow
+
+
+def test_two_simultaneous_pay_mobile_calls_open_only_one_payment(app, fake):
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    _slow_fake(fake)
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    out = []
+
+    def go():
+        t = TestClient(app, base_url="http://testserver")
+        t.cookies.update(c.cookies)
+        out.append(t.post(f"/api/orders/{oid}/pay-mobile"))
+    threads = [threading.Thread(target=go) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(r.status_code for r in out) == [200, 409], [r.text for r in out]
+    assert "en cours" in [r for r in out if r.status_code == 409][0].json()["detail"]
+    assert len(fake.tx) == 1                                                    # un seul paiement chez le service
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 1
+    assert c.post(f"/api/orders/{oid}/pay-mobile").json()["pay_url"].endswith("/tx1")   # ensuite : reprise du paiement ouvert
+
+
+def test_a_failed_payment_creation_releases_the_reservation(app, fake):
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    fake.fail_create = True
+    assert c.post(f"/api/orders/{oid}/pay-mobile").status_code == 502
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+    fake.fail_create = False
+    assert c.post(f"/api/orders/{oid}/pay-mobile").status_code == 200           # la commande n'est pas bloquée
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400               # le paiement ouvert protège la commande
+
+
+def test_a_reservation_is_never_treated_as_a_paid_payment(app, fake):
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    d = connect(app.state.db_path)
+    d.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, pay_url, amount) "
+              "VALUES (1, ?, 'fake', 'reserve-x', NULL, 3500)", (oid,))
+    d.commit()
+    assert c.post(f"/api/orders/{oid}/pay-mobile").status_code == 409           # paiement en cours d'ouverture
+    mine = c.get("/api/my-orders").json()[0]
+    assert mine["pay_url"] is None and mine["payment_started"] is False
+    assert c.get(f"/api/orders/{oid}").json()["status"] == "en_attente_paiement"   # le suivi ne la règle pas
+    assert d.execute("SELECT status FROM payments").fetchone()[0] == "created"
+    d.execute("UPDATE payments SET created_at = datetime('now', '-10 minutes')"); d.commit()   # réservation abandonnée
+    assert c.post(f"/api/orders/{oid}/pay-mobile").status_code == 200           # elle ne bloque pas la commande
+    assert d.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 1
+
+
+# --- Troisième tour : blocage d'une carte, paiements orphelins, échecs répétés ----------------------------------
+
+def _age(app, minutes, where="1=1", args=()):
+    d = connect(app.state.db_path)
+    d.execute(f"UPDATE orders SET created_at = datetime('now', ?) WHERE {where}", (f"-{minutes} minutes", *args))
+    d.commit()
+
+
+def test_a_card_blocked_by_pending_orders_is_free_again_after_an_hour(app, monkeypatch):
+    import app.main as m
+    monkeypatch.setattr(m, "MAX_PENDING_PER_CARD", 4)
+    for _ in range(4):
+        c = web(app); c.get("/c/tok-mama")
+        assert c.post("/api/orders", json=ONE).status_code == 200
+    late = web(app); late.get("/c/tok-mama")
+    assert late.post("/api/orders", json=ONE).status_code == 429                 # bloquée tant que les commandes sont récentes
+    _age(app, 59)
+    assert late.post("/api/orders", json=ONE).status_code == 429                 # 59 minutes : elles comptent encore
+    _age(app, 61)
+    assert late.post("/api/orders", json=ONE).status_code == 200                 # plus d'une heure : la carte est libre
+
+
+def test_cash_taken_orders_are_kept_but_leave_the_card_cap_after_an_hour(app, monkeypatch):
+    import app.main as m
+    monkeypatch.setattr(m, "MAX_PENDING_PER_CARD", 2)
+    awa = login(app, "mama", "awa")
+    ids = []
+    for _ in range(2):
+        c = web(app)
+        ids.append(order(c, "tok-mama"))
+        assert awa.post(f"/api/cashier/{ids[-1]}/receive").status_code == 200   # espèces prises, code jamais tapé
+    other = web(app); other.get("/c/tok-mama")
+    assert other.post("/api/orders", json=ONE).status_code == 429
+    _age(app, 7 * 60)                                                           # bien après STALE_HOURS
+    assert other.post("/api/orders", json=ONE).status_code == 200
+    kept = connect(app.state.db_path).execute("SELECT COUNT(*) FROM orders WHERE cash_received_by IS NOT NULL").fetchone()[0]
+    assert kept == 2                                                            # l'argent a été pris : rien n'est purgé
+    assert sorted(o["id"] for o in awa.get("/api/cashier/pending").json() if o["id"] in ids) == sorted(ids)
+
+
+def test_one_address_cannot_flood_orders_with_many_cookies(app, monkeypatch):
+    import app.main as m
+    monkeypatch.setattr(m, "MAX_ORDERS_PER_IP", 6)
+    codes = []
+    for i in range(8):
+        c = web(app)
+        c.get("/c/tok-mama" if i % 2 else "/c/tok-bobo")
+        item = 1 if i % 2 else connect(app.state.db_path).execute("SELECT MIN(id) FROM menu_items WHERE restaurant_id=2").fetchone()[0]
+        codes.append(c.post("/api/orders", json={**ONE, "lines": [{"item_id": item, "qty": 1}]}))
+    assert [r.status_code for r in codes] == [200] * 6 + [429] * 2
+    assert "réseau" in codes[-1].json()["detail"] and "personnel" in codes[-1].json()["detail"]
+    counters = app.state.counters["order_hits"]
+    counters["testclient"] = [t - 700 for t in counters["testclient"]]           # dix minutes plus tard
+    again = web(app); again.get("/c/tok-mama")
+    assert again.post("/api/orders", json=ONE).status_code == 200
+
+
+def test_an_honest_busy_restaurant_behind_one_wifi_is_not_blocked(app):
+    for i in range(24):                                                          # 24 clients en 10 minutes, même adresse
+        c = web(app)
+        c.get("/c/tok-mama" if i % 2 else "/c/tok-bobo")
+        item = 1 if i % 2 else connect(app.state.db_path).execute("SELECT MIN(id) FROM menu_items WHERE restaurant_id=2").fetchone()[0]
+        assert c.post("/api/orders", json={**ONE, "lines": [{"item_id": item, "qty": 1}]}).status_code == 200
+
+
+def test_order_and_payment_counters_are_pruned(app, monkeypatch):
+    import time
+    import app.main as m
+    monkeypatch.setattr(m, "PRUNE_AT", 3)
+    counters = app.state.counters
+    old = time.time() - 5000
+    for i in range(5):
+        counters["order_hits"][f"10.0.0.{i}"] = [old]
+        counters["pay_failures"][i] = [old]
+    c = web(app); c.get("/c/tok-mama")
+    assert c.post("/api/orders", json=ONE).status_code == 200
+    assert list(counters["pay_failures"]) == [] and list(counters["order_hits"]) == ["testclient"]
+
+
+def _orphan_reservation(app, oid, seconds, pay_url=None):
+    d = connect(app.state.db_path)
+    d.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, pay_url, amount, created_at) "
+              "VALUES (1, ?, 'fake', ?, ?, 3500, datetime('now', ?))", (oid, f"reserve-{seconds}-{pay_url}", pay_url, f"-{seconds} seconds"))
+    d.commit()
+    return d
+
+
+def test_an_orphan_reservation_no_longer_blocks_cancelling(app):
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    d = _orphan_reservation(app, oid, 10)
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400                # réservation récente : peut-être en cours
+    d.execute("UPDATE payments SET created_at = datetime('now', '-200 seconds')"); d.commit()
+    assert c.post(f"/api/orders/{oid}/cancel").json()["cancelled"] is True       # orpheline : n'empêche plus d'annuler
+    oid = order(c, "tok-mama", pay="mobile_money")
+    _orphan_reservation(app, oid, 600, pay_url="https://pay.example/x")
+    assert c.post(f"/api/orders/{oid}/cancel").status_code == 400                # avec adresse de paiement : compte toujours
+
+
+def test_an_orphan_reservation_no_longer_blocks_deleting_settings_or_the_restaurant(app):
+    patron, root = login(app, "mama", "patron"), login(app, None, "root")
+    oid = order(web(app), "tok-mama", pay="mobile_money")
+    d = _orphan_reservation(app, oid, 10)
+    assert patron.delete("/api/payments/settings").status_code == 400
+    d.execute("UPDATE payments SET created_at = datetime('now', '-200 seconds')"); d.commit()
+    assert patron.delete("/api/payments/settings").status_code == 200
+    d.execute("UPDATE payments SET pay_url = 'https://pay.example/y'"); d.commit()
+    assert patron.delete("/api/payments/settings").status_code == 400            # avec adresse de paiement : compte toujours
+    d.execute("UPDATE payments SET pay_url = NULL, created_at = datetime('now', '-10 seconds')"); d.commit()
+    root.post("/api/admin/restaurants/1/suspend")
+    r = root.post("/api/admin/restaurants/1/delete", json={"confirm": "mama"})
+    assert r.status_code == 400 and "paiements en ligne" in r.json()["detail"]
+    d.execute("UPDATE payments SET created_at = datetime('now', '-200 seconds')"); d.commit()
+    assert root.post("/api/admin/restaurants/1/delete", json={"confirm": "mama"}).status_code == 200
+
+
+def test_repeated_payment_creation_failures_are_slowed_down(app, fake):
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    fake.fail_create = True
+    assert [c.post(f"/api/orders/{oid}/pay-mobile").status_code for _ in range(5)] == [502] * 5
+    calls = len(fake.secrets_seen)
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code == 429 and "espèces" in r.json()["detail"]
+    assert len(fake.secrets_seen) == calls                                       # le service n'a plus été appelé
+    other = order(c, "tok-mama", pay="mobile_money")
+    assert c.post(f"/api/orders/{other}/pay-mobile").status_code == 502          # le compteur est par commande
+    app.state.counters["pay_failures"][oid] = [t - 700 for t in app.state.counters["pay_failures"][oid]]
+    fake.fail_create = False
+    assert c.post(f"/api/orders/{oid}/pay-mobile").status_code == 200            # dix minutes plus tard
+
+
+def test_cancelling_checks_payments_and_deletes_in_one_locked_step(app):
+    import time
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    locked, release = threading.Event(), threading.Event()
+
+    def other_request():                      # une réservation de paiement s'insère pendant l'annulation
+        d = connect(app.state.db_path)
+        d.execute("BEGIN IMMEDIATE")
+        d.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, amount) VALUES (1, ?, 'fake', 'reserve-z', 3500)", (oid,))
+        locked.set()
+        release.wait(5)
+        d.commit()
+    t = threading.Thread(target=other_request); t.start()
+    assert locked.wait(5)
+    threading.Timer(0.5, release.set).start()
+    r = c.post(f"/api/orders/{oid}/cancel")                                      # attend le verrou, puis voit la réservation
+    t.join()
+    assert r.status_code == 400 and "paiement est en cours" in r.json()["detail"]
+    d = connect(app.state.db_path)
+    assert d.execute("SELECT COUNT(*) FROM orders WHERE id = ?", (oid,)).fetchone()[0] == 1
+    assert d.execute("SELECT COUNT(*) FROM payments WHERE order_id = ?", (oid,)).fetchone()[0] == 1   # pas de paiement orphelin
+
+
+def test_pay_mobile_rereads_the_order_status_under_the_lock(app, fake, monkeypatch):
+    import app.main as m
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    c = web(app)
+    oid = order(c, "tok-mama", pay="mobile_money")
+    real = m.secrets
+
+    class Hooked:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def token_hex(self, n):               # appelé entre la première lecture et la réservation
+            d = connect(app.state.db_path)
+            d.execute("UPDATE orders SET status = 'payee' WHERE id = ?", (oid,)); d.commit()
+            return real.token_hex(n)
+    monkeypatch.setattr(m, "secrets", Hooked())
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    monkeypatch.undo()
+    assert r.status_code == 400 and "Mobile Money" in r.json()["detail"]
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+    assert fake.secrets_seen == []                                               # le service de paiement n'a pas été appelé
+
+
+def test_an_unexpected_error_while_opening_a_payment_gives_a_clear_answer(app, fake):
+    from test_flow import _enable_online_payment
+    _enable_online_payment(login(app, "mama", "patron"))
+    c = TestClient(app, base_url="http://testserver", raise_server_exceptions=False)
+    c.get("/c/tok-mama")
+    oid = c.post("/api/orders", json={**ONE, "payment": "mobile_money"}).json()["order_id"]
+
+    def boom(*a, **k):
+        raise RuntimeError("secret-interne-123")
+    original = fake.create_charge
+    fake.create_charge = boom                                                    # erreur qui n'est pas une PaymentError
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code == 502 and "espèces" in r.json()["detail"] and "secret-interne" not in r.text
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0   # réservation nettoyée
+    fake.create_charge = original
+    app.state.providers["fake"] = boom                                           # la fabrique elle-même échoue
+    r = c.post(f"/api/orders/{oid}/pay-mobile")
+    assert r.status_code == 502 and "espèces" in r.json()["detail"]
+    assert connect(app.state.db_path).execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0

@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Header, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .images import BadImage, clean_logo, clean_photo, qr_png
 from .payments import CURRENCY, FedaPay, KeyRefused, PaymentError
@@ -38,7 +38,12 @@ CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 MAX_CODE_TRIES = 5
 MAX_PENDING_PER_PHONE = 3     # commandes non payées en même temps, par téléphone
 PRUNE_AT = 2000              # au-delà de ce nombre de compteurs en mémoire, on oublie les anciens
-MAX_PENDING_PER_CARD = 50     # commandes non payées en même temps, par carte (quel que soit le téléphone)
+MAX_PENDING_PER_CARD = 20     # commandes non payées créées dans la dernière heure, par carte (quel que soit le téléphone)
+CARD_WINDOW_MINUTES = 60      # au-delà, une commande en attente ne compte plus dans le plafond de la carte
+MAX_ORDERS_PER_IP = 30        # commandes créées en 10 minutes depuis une même adresse, tous téléphones confondus
+                              # (large : le wifi d'un restaurant partage une seule adresse)
+MAX_PAY_FAILURES = 5          # échecs de création d'un paiement en 10 minutes, par commande
+RESERVATION_SECONDS = 120     # une réservation de paiement plus ancienne est jugée abandonnée
 MAX_PENDING_PER_RESTAURANT = 500   # idem pour tout un restaurant
 MAX_ORDERS_PER_10_MIN = 10    # frein contre les envois en rafale
 VISIT_HOURS = 12              # « mes commandes » : la visite en cours
@@ -100,16 +105,25 @@ class UserIn(BaseModel):
     role: str
 
 
+def _check_price(v):
+    """Un plat gratuit enverrait un montant nul au service de paiement : on le refuse avec un message clair."""
+    if isinstance(v, int) and not isinstance(v, bool) and v < 1:
+        raise ValueError("Le prix doit être d'au moins 1 FCFA. Indiquez le prix du plat.")
+    return v
+
+
 class ItemIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    price: int = Field(ge=0, le=1_000_000)
+    price: int = Field(ge=1, le=1_000_000)
+    _price_msg = field_validator("price", mode="before")(_check_price)
     description: str = Field(default="", max_length=200)
     category_id: DbId | None = None
 
 
 class ItemPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    price: int | None = Field(default=None, ge=0, le=1_000_000)
+    price: int | None = Field(default=None, ge=1, le=1_000_000)
+    _price_msg = field_validator("price", mode="before")(_check_price)
     available: bool | None = None
     description: str | None = Field(default=None, max_length=200)
     category_id: DbId | None = None   # null explicite = « sans catégorie »
@@ -170,6 +184,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
     today = f"date('now', '{tz:+d} hours')"
 
     base_url = os.getenv("BASE_URL", "")
+    if dev_mode and urlparse(base_url).scheme == "https":
+        # Le paiement simulé (/api/dev/pay) est ouvert en ENV=dev : une adresse publique en https signale un vrai
+        # serveur resté en mode développement. On refuse de démarrer plutôt que d'offrir des commandes gratuites.
+        raise RuntimeError("ENV vaut « dev » mais BASE_URL est une adresse https : le paiement simulé serait ouvert à tous. "
+                           "Mettez ENV=prod, ou retirez BASE_URL.")
     if not dev_mode:
         # En production on refuse de démarrer avec des réglages dangereux, plutôt que de tourner « presque » sécurisé.
         problems = []
@@ -321,19 +340,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
     account_failures: dict[tuple, list[float]] = {}  # (restaurant, nom) -> heures des échecs récents, toutes adresses
     ip_failures: dict[str, list[float]] = {}        # adresse IP -> heures des échecs récents
     wh_hits: dict[str, list[float]] = {}            # restaurant -> heures des notifications reçues
-    app.state.counters = {"failures": failures, "account_failures": account_failures,
-                          "ip_failures": ip_failures, "wh_hits": wh_hits}   # lus par les tests
+    order_hits: dict[str, list[float]] = {}         # adresse IP -> heures des commandes créées
+    pay_failures: dict[int, list[float]] = {}       # commande -> heures des échecs de création de paiement
+    app.state.counters = {"failures": failures, "account_failures": account_failures, "ip_failures": ip_failures,
+                          "wh_hits": wh_hits, "order_hits": order_hits, "pay_failures": pay_failures}   # lus par les tests
 
     def prune_attempts() -> None:
         """Ces compteurs vivent en mémoire : sans nettoyage, un attaquant qui invente des noms ou des adresses
         les ferait grossir sans fin. Au-delà d'un seuil, on oublie ce qui est ancien (selon la DERNIÈRE activité :
         un compteur encore actif n'est jamais effacé)."""
-        if len(failures) + len(account_failures) + len(ip_failures) + len(wh_hits) < PRUNE_AT:
+        if len(failures) + len(account_failures) + len(ip_failures) + len(wh_hits) + len(order_hits) + len(pay_failures) < PRUNE_AT:
             return
         now = time.time()
         for k in [k for k, (_, until, last) in failures.items() if until < now and last < now - IP_WINDOW]:
             failures.pop(k, None)
-        for table, window in ((account_failures, IP_WINDOW), (ip_failures, IP_WINDOW), (wh_hits, 60)):
+        for table, window in ((account_failures, IP_WINDOW), (ip_failures, IP_WINDOW), (wh_hits, 60),
+                              (order_hits, 600), (pay_failures, 600)):
             for k in [k for k, v in table.items() if not any(t > now - window for t in v)]:
                 table.pop(k, None)
     SESSION_HOURS = 12
@@ -921,7 +943,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             o["can_cancel"] = pending and not o["cash_received"]  # avant que le caissier ait pris l'argent
             o["lines"] = [dict(x) for x in conn.execute(
                 "SELECT name, price, qty FROM order_items WHERE order_id = ?", (o["id"],)).fetchall()]
-            pay = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' "
+            pay = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' AND pay_url IS NOT NULL "
                                "AND created_at > datetime('now', '-30 minutes') ORDER BY id DESC", (o["id"],)).fetchone()
             o["pay_url"] = pay["pay_url"] if pending and pay else None   # reprendre un paiement déjà démarré
             o["payment_started"] = bool(pending and pay)
@@ -936,7 +958,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return [item_out(r) for r in rows]
 
     @app.post("/api/orders")
-    def create_order(body: OrderIn, sid: str | None = Cookie(default=None),
+    def create_order(body: OrderIn, request: Request, sid: str | None = Cookie(default=None),
                      card: str | None = Cookie(default=None)):
         """Crée la commande en attente de paiement. La cuisine ne la voit PAS."""
         if not sid:
@@ -950,8 +972,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if waiting >= MAX_PENDING_PER_PHONE:
             raise HTTPException(429, f"Vous avez déjà {waiting} commandes à payer. Payez-les ou annulez-en une.")
         # Le cookie « sid » se change en une seconde : on plafonne aussi par carte et par restaurant.
+        # Seules comptent les commandes de la dernière heure : un blocage ne dure donc jamais plus d'une heure.
         on_card = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? AND card_number = ? "
-                               "AND status = 'en_attente_paiement'", (c["restaurant_id"], c["number"])).fetchone()[0]
+                               "AND status = 'en_attente_paiement' AND created_at > datetime('now', ?)",
+                               (c["restaurant_id"], c["number"], f"-{CARD_WINDOW_MINUTES} minutes")).fetchone()[0]
         if on_card >= MAX_PENDING_PER_CARD:
             raise HTTPException(429, "Cette carte a déjà trop de commandes à payer. Demandez de l'aide au personnel.")
         in_restaurant = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? AND status = 'en_attente_paiement'",
@@ -962,6 +986,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
                               (sid,)).fetchone()[0]
         if recent >= MAX_ORDERS_PER_10_MIN:
             raise HTTPException(429, "Trop de commandes en peu de temps. Patientez quelques minutes.")
+        ip = request.client.host if request.client else "inconnue"
+        now = time.time()
+        ip_recent = [t for t in order_hits.get(ip, []) if t > now - 600]
+        if len(ip_recent) >= MAX_ORDERS_PER_IP:
+            order_hits[ip] = ip_recent
+            raise HTTPException(429, "Trop de commandes depuis ce réseau en peu de temps. Patientez dix minutes, "
+                                     "ou demandez de l'aide au personnel.")
         items, total = [], 0
         for line in body.lines:
             it = conn.execute(
@@ -971,6 +1002,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(400, f"Article {line.item_id} indisponible")
             total += it["price"] * line.qty  # prix calculé côté serveur, jamais côté client
             items.append((it, line.qty))
+        if total <= 0:   # ancien plat à 0 FCFA : jamais de montant nul vers le paiement
+            raise HTTPException(400, "Le total de la commande est nul. Prévenez le personnel : le prix d'un plat est à corriger.")
         with tx():
             cur = conn.execute(
                 "INSERT INTO orders(restaurant_id, card_number, device_id, total, pay_choice) VALUES (?,?,?,?,?)",
@@ -979,6 +1012,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.executemany(
                 "INSERT INTO order_items(order_id,item_id,name,price,qty) VALUES (?,?,?,?,?)",
                 [(oid, it["id"], it["name"], it["price"], q) for it, q in items])
+        order_hits[ip] = ip_recent + [now]
+        prune_attempts()
         return {"order_id": oid, "total": total, "payment": body.payment, "status": "en_attente_paiement"}
 
     @app.get("/api/orders/{order_id}")
@@ -1009,19 +1044,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(404, "Commande introuvable, déjà payée ou déjà encaissée")
         return {"order_id": order_id, "payment": body.payment}
 
+    # Un paiement « en cours » : adresse de paiement donnée il y a moins de 30 minutes, ou réservation de moins de
+    # RESERVATION_SECONDS (une réservation plus ancienne est orpheline : le processus est mort avant l'appel au service).
+    # Le paramètre « ? » qui suit la requête est le délai de réservation.
+    LIVE_PAYMENT_SQL = ("status = 'created' AND created_at > datetime('now', '-30 minutes') "
+                        "AND (pay_url IS NOT NULL OR created_at > datetime('now', ?))")
+
     @app.post("/api/orders/{order_id}/cancel")
     def cancel_order(order_id: int, sid: str | None = Cookie(default=None)):
         """Le client abandonne une commande non payée, tant que le caissier n'a pas pris l'argent."""
-        ok = conn.execute("SELECT 1 FROM orders WHERE id = ? AND device_id = ? AND status = 'en_attente_paiement' "
-                          "AND cash_received_by IS NULL", (order_id, sid or "")).fetchone()
+        # Vérification et suppression dans la même transaction verrouillée : une réservation de paiement ne peut
+        # pas s'insérer entre les deux et laisser un paiement orphelin.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ok = conn.execute("SELECT 1 FROM orders WHERE id = ? AND device_id = ? AND status = 'en_attente_paiement' "
+                              "AND cash_received_by IS NULL", (order_id, sid or "")).fetchone()
+            busy = conn.execute(f"SELECT 1 FROM payments WHERE order_id = ? AND (status = 'paid_orphan' OR ({LIVE_PAYMENT_SQL}))",
+                                (order_id, f"-{RESERVATION_SECONDS} seconds")).fetchone() if ok else None
+            if not ok or busy:
+                conn.rollback()
+            else:
+                drop_orders([order_id])
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         if not ok:
             raise HTTPException(400, "Impossible d'annuler : commande introuvable, déjà encaissée ou déjà payée")
-        busy = conn.execute("SELECT 1 FROM payments WHERE order_id = ? AND (status = 'paid_orphan' OR (status = 'created' "
-                            "AND created_at > datetime('now', '-30 minutes')))", (order_id,)).fetchone()
         if busy:   # un paiement en ligne est peut-être en train d'aboutir : on ne supprime pas la commande sous ses pieds
             raise HTTPException(400, "Un paiement est en cours pour cette commande. Attendez sa confirmation.")
-        with tx():
-            drop_orders([order_id])
         return {"order_id": order_id, "cancelled": True}
 
     @app.post("/api/orders/{order_id}/confirm-cash")
@@ -1067,6 +1118,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         la transaction est payée, pour le bon montant, dans la bonne devise. Renvoie l'état du paiement."""
         if pay["status"] != "created":
             return pay["status"]
+        if pay["pay_url"] is None:   # simple réservation : le service de paiement n'a encore rien créé
+            return "created"
         settings = pay_settings(pay["restaurant_id"])
         if not settings:
             return "created"
@@ -1118,7 +1171,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         """Filet de sécurité si un webhook s'est perdu : le suivi de la commande revérifie (au plus toutes les 3 à 4 s)."""
         rows = conn.execute(
             "SELECT p.* FROM payments p JOIN orders o ON o.id = p.order_id "
-            "WHERE o.device_id = ? AND o.status = 'en_attente_paiement' AND p.status = 'created' "
+            "WHERE o.device_id = ? AND o.status = 'en_attente_paiement' AND p.status = 'created' AND p.pay_url IS NOT NULL "
             "AND p.created_at > datetime('now', '-2 hours') AND (p.checked_at IS NULL OR p.checked_at <= datetime('now', '-3 seconds')) "
             "AND (? IS NULL OR p.order_id = ?)", (device_id, order_id, order_id)).fetchall()
         for pay in rows:
@@ -1168,25 +1221,70 @@ def create_app(db_path: str | None = None) -> FastAPI:
             if dev_mode and mobile_master:
                 return {"simulation": True}
             raise HTTPException(400, "Le paiement Mobile Money n'est pas disponible. Payez en espèces à la caisse.")
-        again = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' "
-                             "AND created_at > datetime('now', '-30 minutes') ORDER BY id DESC", (order_id,)).fetchone()
-        if again and again["pay_url"]:   # un paiement est déjà ouvert : on n'en crée pas un second
-            return {"pay_url": again["pay_url"]}
-        if conn.execute("SELECT COUNT(*) FROM payments WHERE order_id = ? AND created_at > datetime('now', '-1 hour')",
-                        (order_id,)).fetchone()[0] >= 5:
-            raise HTTPException(429, "Trop de tentatives de paiement. Réessayez plus tard ou payez en espèces.")
+        if o["total"] <= 0:   # jamais de montant nul vers le service de paiement
+            raise HTTPException(400, "Le total de la commande est nul. Prévenez le personnel : le prix d'un plat est à corriger.")
+        now = time.time()
+        failed = [t for t in pay_failures.get(order_id, []) if t > now - 600]
+        if len(failed) >= MAX_PAY_FAILURES:   # chaque essai occupe un fil jusqu'à 8 s : on freine un service qui échoue
+            pay_failures[order_id] = failed
+            raise HTTPException(429, "Le paiement a échoué plusieurs fois. Patientez dix minutes, ou payez en espèces à la caisse.")
+        # Réservation : on écrit d'abord une ligne « created » sans adresse de paiement, DANS une transaction qui
+        # verrouille la base (BEGIN IMMEDIATE). Une requête simultanée voit cette ligne et n'ouvre pas un second paiement.
+        reserved = secrets.token_hex(16)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Le statut est relu ici, sous verrou : la commande a pu être payée ou annulée depuis la première lecture.
+            now_o = conn.execute("SELECT total, status, pay_choice FROM orders WHERE id = ? AND device_id = ? AND restaurant_id = ?",
+                                 (order_id, sid or "", rid)).fetchone()
+            if not now_o or now_o["status"] != "en_attente_paiement" or now_o["pay_choice"] != "mobile_money":
+                conn.commit()
+                raise HTTPException(400, "Cette commande ne peut pas être payée par Mobile Money")
+            o = now_o
+            conn.execute("DELETE FROM payments WHERE order_id = ? AND status = 'created' AND pay_url IS NULL "
+                         "AND created_at <= datetime('now', ?)", (order_id, f"-{RESERVATION_SECONDS} seconds"))   # réservation abandonnée
+            again = conn.execute("SELECT pay_url FROM payments WHERE order_id = ? AND status = 'created' "
+                                 "AND created_at > datetime('now', '-30 minutes') ORDER BY pay_url IS NULL, id DESC",
+                                 (order_id,)).fetchone()
+            if again and again["pay_url"]:   # un paiement est déjà ouvert : on n'en crée pas un second
+                conn.commit()
+                return {"pay_url": again["pay_url"]}
+            if again:   # une autre requête est en train d'ouvrir le paiement
+                conn.commit()
+                raise HTTPException(409, "Un paiement est en cours d'ouverture. Patientez quelques secondes, puis réessayez.")
+            if conn.execute("SELECT COUNT(*) FROM payments WHERE order_id = ? AND created_at > datetime('now', '-1 hour')",
+                            (order_id,)).fetchone()[0] >= 5:
+                conn.commit()
+                raise HTTPException(429, "Trop de tentatives de paiement. Réessayez plus tard ou payez en espèces.")
+            pid = conn.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, pay_url, amount, currency) "
+                               "VALUES (?,?,?,?,NULL,?,?)", (rid, order_id, settings["provider"], f"reserve-{reserved}",
+                                                             o["total"], CURRENCY)).lastrowid
+            conn.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            conn.rollback()
+            raise
         public = (base_url or str(request.base_url)).rstrip("/")
         try:
             provider, secret = provider_and_secret(settings)
             charge = provider.create_charge(secret, amount=o["total"], description=f"Commande n°{order_id}",
                                             return_url=f"{public}/c/{card}")
-        except PaymentError as e:
-            security_log.warning("création du paiement impossible (restaurant %s) : %s", rid, e)
+        except Exception as e:   # PaymentError, mais aussi toute autre erreur inattendue : jamais de 500 muet
+            with tx():   # la réservation ne doit pas bloquer la commande
+                conn.execute("DELETE FROM payments WHERE id = ? AND pay_url IS NULL", (pid,))
+            pay_failures[order_id] = [t for t in pay_failures.get(order_id, []) if t > time.time() - 600] + [time.time()]
+            prune_attempts()
+            if isinstance(e, PaymentError):
+                security_log.warning("création du paiement impossible (restaurant %s) : %s", rid, e)
+            else:   # on ne journalise que le type : le message d'une erreur inattendue pourrait contenir un secret
+                security_log.error("création du paiement : erreur inattendue (restaurant %s) : %s", rid, type(e).__name__)
             raise HTTPException(502, "Le service de paiement ne répond pas. Réessayez, ou payez en espèces à la caisse.")
+        except BaseException:
+            with tx():
+                conn.execute("DELETE FROM payments WHERE id = ? AND pay_url IS NULL", (pid,))
+            raise
         with tx():
-            conn.execute("INSERT INTO payments(restaurant_id, order_id, provider, reference, pay_url, amount, currency) "
-                         "VALUES (?,?,?,?,?,?,?)", (rid, order_id, settings["provider"], charge.reference, charge.pay_url,
-                                                    o["total"], CURRENCY))
+            conn.execute("UPDATE payments SET reference = ?, pay_url = ? WHERE id = ?", (charge.reference, charge.pay_url, pid))
         return {"pay_url": charge.pay_url}
 
     # --- Réglages de paiement du restaurant (patron) : clés chiffrées, jamais renvoyées -------------
@@ -1258,8 +1356,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.delete("/api/payments/settings")
     def delete_pay_settings(request: Request, actor: sqlite3.Row = Depends(require())):
         rid = actor["restaurant_id"]
-        if conn.execute("SELECT 1 FROM payments WHERE restaurant_id = ? AND status = 'created' "
-                        "AND created_at > datetime('now', '-30 minutes')", (rid,)).fetchone():
+        if conn.execute(f"SELECT 1 FROM payments WHERE restaurant_id = ? AND {LIVE_PAYMENT_SQL}",
+                        (rid, f"-{RESERVATION_SECONDS} seconds")).fetchone():
             raise HTTPException(400, "Des paiements sont en cours : attendez qu'ils se terminent.")
         with tx():
             conn.execute("DELETE FROM payment_settings WHERE restaurant_id = ?", (rid,))
@@ -1664,8 +1762,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(400, f"Pour confirmer, tapez exactement l'adresse du restaurant : {r['slug']}")
         if r["active"]:
             raise HTTPException(400, "Suspendez d'abord ce restaurant : sa suppression est définitive.")
-        if conn.execute("SELECT 1 FROM payments WHERE restaurant_id = ? AND (status = 'paid_orphan' OR (status = 'created' "
-                        "AND created_at > datetime('now', '-30 minutes'))) LIMIT 1", (rid,)).fetchone():
+        if conn.execute(f"SELECT 1 FROM payments WHERE restaurant_id = ? AND (status = 'paid_orphan' OR ({LIVE_PAYMENT_SQL})) LIMIT 1",
+                        (rid, f"-{RESERVATION_SECONDS} seconds")).fetchone():
             raise HTTPException(400, "Des paiements en ligne sont en cours ou à rembourser : réglez-les avant de supprimer ce restaurant.")
         backup = safety_copy(conn, f"suppression-{r['slug']}")   # de quoi revenir en arrière en cas d'erreur
         with tx():

@@ -457,10 +457,18 @@ def test_only_the_first_cashier_is_credited_and_the_second_is_told(app):
     assert awa.post(f"/api/cashier/{oid}/receive").json()["detail"] == "Déjà encaissée par koffi"  # même après le paiement
 
 
-def test_codes_are_unique_among_waiting_orders(app):
+def test_codes_are_unique_among_waiting_orders(app, monkeypatch):
+    import app.main as m
     from app.main import CODE_ALPHABET
+    monkeypatch.setattr(m, "MAX_ORDERS_PER_IP", 1000)   # ce test pose 40 commandes depuis une seule adresse : le plafond par adresse n'est pas son sujet
     awa = login(app, "mama", "awa")
-    ids = [order(web(app), "tok-mama") for _ in range(40)]
+    # 40 commandes en attente, réparties sur 4 cartes (le plafond est de 20 par carte)
+    conn = connect(app.state.db_path)
+    for n in (8, 9, 10):
+        conn.execute("INSERT INTO cards(restaurant_id, number, token) VALUES (1,?,?)", (n, f"tok-mama-{n}"))
+    conn.commit()
+    tokens = ["tok-mama", "tok-mama-8", "tok-mama-9", "tok-mama-10"]
+    ids = [order(web(app), tokens[i % 4]) for i in range(40)]
     codes = [awa.post(f"/api/cashier/{i}/receive").json()["code"] for i in ids]
     assert len(set(codes)) == 40 and all(set(x) <= set(CODE_ALPHABET) for x in codes)
     assert not set("01OIL") & set(CODE_ALPHABET)                                          # pas de caractères qu'on confond
