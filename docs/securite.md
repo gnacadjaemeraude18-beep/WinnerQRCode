@@ -15,10 +15,10 @@ Chaque protection ci-dessous est vérifiée par un test automatique (`pytest`), 
 
 | Menace | Protection |
 |---|---|
-| Mot de passe deviné | 8 caractères minimum, mots de passe courants refusés, stockage haché (scrypt), blocage après 5 échecs sur un compte et 30 en 10 minutes depuis une même adresse |
+| Mot de passe deviné | 8 caractères minimum, mots de passe courants refusés, stockage haché (scrypt), blocage de 5 minutes après 5 échecs sur un compte **depuis une même adresse** (le vrai propriétaire, depuis une autre adresse, n'est pas bloqué), 20 échecs en 10 minutes sur un compte toutes adresses confondues, et 30 en 10 minutes depuis une même adresse tous comptes confondus |
 | Session volée | Cookie `HttpOnly`, `Secure` (HTTPS), `SameSite=Strict` pour le personnel ; session de 12 h ; coupée au changement de mot de passe ou à la désactivation |
 | Quelqu'un connaît le mot de passe d'un autre | Personne ne choisit le mot de passe d'un autre : le système génère un **provisoire** (nom + poste + 8 caractères au hasard, 31^8 ≈ 850 milliards de combinaisons), affiché une seule fois et jamais gardé en clair. La personne doit le **remplacer à sa première connexion** ; avant, tout est fermé (`403`). Il expire au bout de 7 jours, et d'une heure une fois utilisé |
-| Un collègue devine le provisoire d'après le nom et le poste | La partie lisible n'est qu'un repère : la sécurité vient des 8 caractères aléatoires, et l'essai est limité (5 échecs par compte, 30 par adresse) |
+| Un collègue devine le provisoire d'après le nom et le poste | La partie lisible n'est qu'un repère : la sécurité vient des 8 caractères aléatoires, et l'essai est limité (5 échecs par compte et par adresse, 20 par compte, 30 par adresse) |
 | Le créateur du compte l'utilise avant la personne | Limite connue : tant que la personne ne s'est pas connectée, quelqu'un qui connaît le provisoire pourrait le faire. La page Comptes montre « jamais connecté » pour le repérer, et le provisoire expire |
 | Mot de passe oublié | Le patron (pour son équipe) ou le propriétaire (pour un patron) génère un **nouveau provisoire** ; l'ancien et les sessions sont coupés, et le changement est de nouveau obligatoire. Chacun peut aussi changer le sien à tout moment |
 | Employé qui part | **Désactiver** (réversible) ou **supprimer** (définitif). Le nom d'un caissier qui a encaissé reste dans l'historique (« awa (supprimé) »), car on doit toujours savoir qui a pris quel argent |
@@ -46,6 +46,10 @@ Chaque protection ci-dessous est vérifiée par un test automatique (`pytest`), 
 | Rejeu d'une notification | Sans effet : le règlement est idempotent |
 | Vol de la base de données | Les clés de paiement y sont **chiffrées** ; la clé de chiffrement est hors de la base |
 | Caissier qui valide sans argent | Le client doit taper le code que le caissier lui donne ; l'encaissement n'est crédité qu'à cette saisie ; chaque encaissement porte le nom du caissier |
+| Commandes en attente de paiement envoyées en masse (en changeant de cookie) | 3 par téléphone, 50 par carte et 500 par restaurant ; elles disparaissent d'elles-mêmes après `STALE_HOURS` |
+| Paiement en ligne reçu deux fois en même temps (notification + suivi du client) | Le paiement est réservé (`created` vers `paid`) dans la même transaction que le règlement de la commande : le second appel ne peut rien écraser |
+| Code d'encaissement tapé juste après l'annulation de l'encaissement | Le règlement en espèces exige que l'encaissement soit encore en place |
+| Identifiant géant dans une URL (`/api/orders/9999…`) | Réponse 404 (un nombre trop grand pour la base ne correspond à rien) ; dans un corps de requête : 422 |
 | Devinette du code d'encaissement | 5 essais par commande, puis nouveau code ; unique parmi les commandes en attente |
 | L'argent passe par la plateforme | **Non** : il va directement sur le compte de paiement de chaque restaurant |
 

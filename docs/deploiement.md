@@ -28,12 +28,21 @@ docker compose run --rm app python -m tools.create_admin VOTRE-NOM    # votre co
 Caddy obtient et renouvelle tout seul le certificat HTTPS (gratuit). L'application refuse de démarrer si `BASE_URL`
 n'est pas en `https` ou si `SECRETS_KEY` manque : c'est voulu.
 
+**L'adresse réelle des visiteurs.** Les freins anti-abus (blocage des mauvais mots de passe par adresse) ont besoin de
+voir l'adresse du visiteur, pas celle de Caddy. Le `Dockerfile` lance donc uvicorn avec `--proxy-headers --forwarded-allow-ips "*"`,
+et Caddy transmet l'adresse réelle (`X-Forwarded-For`). Cela n'est sûr que parce que le port 8000 n'est **pas** publié :
+`docker-compose.yml` utilise `expose`, pas `ports`, donc seul Caddy peut parler à l'application. Si vous changez cela
+(port 8000 ouvert à internet, autre serveur devant), n'utilisez plus `"*"` : indiquez l'adresse de votre serveur HTTPS,
+sinon n'importe qui peut écrire une fausse adresse et échapper au blocage. Vérification : après quelques mauvaises
+connexions depuis votre téléphone, `docker compose logs app | grep "connexion échouée"` doit montrer **votre** adresse, pas
+celle du réseau Docker (172.x ou 10.x).
+
 **Ne changez plus `BASE_URL` ensuite** : l'adresse est imprimée dans les QR codes des cartes.
 
 ## 3. Vérifier que tout est en ordre
 
 ```bash
-curl -s https://commande.mon-domaine.com/healthz        # {"status":"ok","version":"…","schema":1}
+curl -s https://commande.mon-domaine.com/healthz        # {"status":"ok","version":"…","schema":4}
 curl -sI https://commande.mon-domaine.com/ | grep -i -E "strict-transport|content-security|x-frame"   # les protections sont là
 curl -s -o /dev/null -w "%{http_code}\n" https://commande.mon-domaine.com/docs     # 404 : la documentation de l'API est masquée
 ```

@@ -85,11 +85,12 @@ pytest                                           # toute la suite de tests
 - **Suppression** : un patron peut supprimer un compte de son équipe, et le propriétaire un patron, un administrateur ou un restaurant entier (suspension préalable, adresse retapée, copie de sécurité faite avant, refusé s'il reste un paiement à rembourser). Le nom d'un caissier qui a encaissé reste dans l'historique sous la forme « awa (supprimé) ».
 - Les prix sont calculés côté serveur. Le serveur vérifie lui-même chaque paiement en ligne auprès du service de paiement.
 - Un code d'encaissement est unique parmi les commandes en attente, ne marche que pour sa commande et le téléphone du client qui l'a passée, et se bloque après 5 essais faux.
+- Les mauvais mots de passe bloquent **l'adresse** de celui qui se trompe (5 essais par compte), pas le vrai propriétaire qui se connecte d'ailleurs ; un compte visé depuis beaucoup d'adresses est freiné à 20 échecs en 10 minutes.
 - Aucune route ne modifie le montant, le statut ou le caissier d'une commande déjà enregistrée.
 
 ## État du projet
 
-**Fait et testé (131 tests)** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
+**Fait et testé** : page du propriétaire, sécurité renforcée, paiement en ligne prêt à brancher, migrations, sauvegardes, identité du restaurant (logo, couleur automatique, mode de service), menu avec catégories et photos, écran du client, multi-restaurants isolés, administration de la plateforme, cartes QR et leur impression, menu, choix du paiement par le client, parcours espèces avec code et annulation, plusieurs caissiers sans double encaissement, cuisine, tableau de bord, historique, comptes et rôles.
 
 **Reste à faire**
 - [ ] **Valider FedaPay en sandbox** (guide : `docs/deploiement.md`, section 9). Le code est prêt, mais n'a jamais parlé au vrai service.
@@ -123,7 +124,9 @@ tools/
   make_secrets_key.py    génère la clé de chiffrement
   rotate_secrets_key.py  change la clé de chiffrement
 tests/
-  test_flow.py      131 tests : parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
+  test_flow.py      parcours, rôles, isolation, sécurité, paiement, migrations, sauvegardes, côté client
+  test_agents.py    cohérence des agents de travail et de la commande /revue
+  test_revue.py     tests de la revue : verrouillage des comptes, compteurs, concurrence, limites des corps, migration 4, écrans (Node)
 docs/
   architecture.md   documentation technique
   securite.md       menaces et protections

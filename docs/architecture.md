@@ -94,6 +94,11 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 | GET | `/healthz` | Contrôle de santé pour l'hébergeur |
 
 **Session**: `POST /api/login` (restaurant, nom, mot de passe), `POST /api/logout`, `GET /api/me`.
+`POST /api/login` refuse les champs trop longs (`422` : restaurant 40, nom 80, mot de passe 200 caractères).
+`GET /api/me` renvoie `name`, `role`, `must_change_password` et `restaurant` (`null` pour la plateforme). `restaurant` contient
+`slug`, `name`, `logo`, `color` (couleur d'accent claire) et `theme` : `{light, dark}`, chacun avec `accent`, `accent_fg` et
+`accent_soft` (couleurs `#rrggbb` déjà vérifiées pour les contrastes). Les pages du personnel mémorisent `theme` dans le
+navigateur et ne l'appliquent qu'après avoir revérifié chaque couleur.
 
 **Caissier**
 
@@ -104,7 +109,11 @@ Le montant crédité à un caissier n'existe qu'à partir de `confirm-cash`. Ava
 | POST | `/api/cashier/{id}/new-code` | Nouveau code (client bloqué ou code oublié) |
 | POST | `/api/cashier/{id}/undo-receive` | Annuler un encaissement par erreur (lui ou le patron, avant la saisie du code) |
 
-**Cuisine**: `GET /api/kitchen` (commandes payées), `POST /api/kitchen/{id}/next` (statut suivant).
+**Cuisine**: `GET /api/kitchen` (commandes payées), `POST /api/kitchen/{id}/next?seen=<étape>` (statut suivant).
+`seen` est l'étape que l'écran affichait (`payee`, `en_preparation` ou `prete`). Si la commande a déjà avancé (double clic,
+deux écrans), la route répond **`409`** « L'écran vient d'être mis à jour : cette commande a déjà avancé. » et ne fait avancer
+rien. Sans `seen`, la commande avance d'une étape sans contrôle. L'écran de la cuisine se recharge sur un `409` ; toute autre
+erreur (session expirée, réseau) est affichée.
 
 **Patron** (aussi accessible aux autres rôles pour les routes ci-dessus)
 
@@ -151,7 +160,8 @@ Les clés de paiement sont chiffrées en base (`app/secrets_box.py`) avec `SECRE
 
 ## Migrations de la base
 
-`schema_migrations` garde les versions appliquées. La version 1 est le schéma actuel. Tout changement futur s'écrit comme une
+`schema_migrations` garde les versions appliquées. La version 1 est le schéma de départ ; la version actuelle est la **4**
+(2 : mots de passe provisoires, 3 : suppression de compte, 4 : index). Tout changement futur s'écrit comme une
 migration numérotée (`MIGRATIONS` dans `app/db.py`), appliquée une fois, **dans une transaction**, après une copie de
 sécurité. L'application refuse de démarrer sur une base plus récente qu'elle, ou sur une base d'une ancienne version de développement.
 
@@ -168,10 +178,9 @@ sécurité. L'application refuse de démarrer sur une base plus récente qu'elle
 
 ## Limites connues
 
-- **Pas de migration de base** : un changement de schéma oblige à repartir d'une base neuve.
 - **Secret de webhook unique** (`PAYMENT_SECRET`) : à terme, un par restaurant, lié à son compte marchand.
 - **Images dans la base** : logos et photos sont stockés dans SQLite, sauvegardés avec elle. Pratique pour démarrer ; avec beaucoup de restaurants et de photos, il faudra un stockage d'objets et un CDN.
-- **Un seul processus** : les compteurs d'essais de connexion sont en mémoire, SQLite est en mode WAL avec une connexion par fil d'exécution. Au-delà d'un processus, il faudra une base serveur et un stockage partagé pour ces compteurs.
+- **Un seul processus** : les compteurs d'essais de connexion (par compte et adresse, par compte, par adresse) et de notifications sont en mémoire, nettoyés selon l'âge de leur dernière activité (seuil `PRUNE_AT`), SQLite est en mode WAL avec une connexion par fil d'exécution. Au-delà d'un processus, il faudra une base serveur et un stockage partagé pour ces compteurs.
 - Le jour des chiffres est compté avec `TZ_OFFSET_HOURS` (un décalage fixe, sans heure d'été).
 - Le client suit sa commande par interrogations régulières (pas de notification poussée) ; s'il change de navigateur, il perd le lien avec ses commandes en cours.
 - Un encaissement dont le client ne tape jamais le code reste « en attente » : il n'est pas compté, et le patron ne voit qu'un nombre de commandes en attente.
