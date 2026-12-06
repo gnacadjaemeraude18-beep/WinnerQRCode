@@ -1,0 +1,50 @@
+# Les quatre agents du projet
+
+Quatre agents spécialisés vivent dans le dépôt (`.claude/agents/`). Ils s'utilisent avec Claude Code et se suivent **dans cet ordre** :
+
+```
+testeur  →  relecteur  ┐
+                       ├→  développeur
+            sécurité   ┘
+```
+
+| Agent | Rôle | Ce qu'il peut faire | Ce qu'il ne peut pas faire |
+|---|---|---|---|
+| **testeur** | Prouve que ça marche, cherche comment ça casse | Lancer les tests, **écrire des tests** dans `tests/` | Modifier le code de l'application |
+| **relecteur** | Relit : justesse, cohérence, simplicité | Lire, comparer, citer `fichier:ligne` | Modifier quoi que ce soit (outils de lecture seule) |
+| **sécurité** | Cherche les failles exploitables | Lire, lancer `ruff`, `bandit`, `pip-audit` | Modifier quoi que ce soit ; afficher un secret |
+| **développeur** | Applique les corrections des trois rapports | Modifier le code, les tests, la documentation, faire des commits | Pousser, créer une branche, décider d'un choix de produit |
+
+Le testeur passe en premier : on veut un état des tests avant de relire. Le relecteur et l'agent sécurité lisent en parallèle
+(ils ne modifient rien, ils ne se gênent pas). Le développeur passe en dernier, avec les trois rapports sous les yeux.
+
+## Les utiliser
+
+- **Tout enchaîner** : taper `/revue` dans Claude Code, avec une cible facultative (`/revue app/payments.py`, `/revue le paiement Mobile Money`).
+  Sans cible, la revue porte sur les changements récents.
+- **Un agent seul** : « Utilise l'agent sécurité sur les routes de paiement », « Demande au testeur de couvrir la suppression d'un restaurant ».
+- Les agents lisent `CLAUDE.md` : c'est là que sont écrites les règles du projet (invariants, style, git).
+
+## Garde-fous
+
+- Les agents « lecture seule » n'ont **pas** les outils de modification : ce n'est pas une promesse, c'est une limite technique.
+  Un test (`tests/test_agents.py`) vérifie que le relecteur et l'agent sécurité n'obtiennent jamais `Edit` ni `Write`.
+- Le développeur s'arrête et pose la question dès qu'une correction demande une décision de produit : suppression ou migration de données,
+  droits d'un rôle, comportement d'un paiement, nouvelle dépendance ou nouveau service.
+- Aucun agent ne pousse de code. C'est vous qui décidez de ce qui part sur GitHub.
+- Les commits du développeur ne portent aucune mention d'auteur ou de co-auteur.
+
+## Limites à connaître
+
+- Un agent donne un **avis argumenté**, pas une garantie. Un rapport « rien à signaler » ne remplace pas un test réel
+  (serveur de production, opérateur de paiement, vrais téléphones) ni un contrôle par un expert de sécurité externe.
+- Le testeur et l'agent sécurité peuvent se tromper dans les deux sens (fausse alerte, faille ratée) : relisez les constats importants.
+- Les agents ne voient que ce qui est dans le dépôt et l'environnement de travail. Ils ne savent rien de votre serveur réel.
+- Chaque revue complète consomme du temps et des ressources : réservez `/revue` aux changements qui comptent (paiement, droits, base de données),
+  pas à chaque ligne modifiée.
+
+## Les modifier
+
+Chaque agent est un fichier Markdown avec un en-tête (nom, description, outils) puis ses consignes en français.
+Pour changer son comportement, éditez le texte. Pour changer ce qu'il a le droit de faire, éditez la ligne `tools:` : le test
+`tests/test_agents.py` vous préviendra si un agent de lecture seule reçoit un outil de modification.

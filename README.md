@@ -55,7 +55,7 @@ Un restaurant suspendu perd aussitôt son personnel connecté et ne peut plus re
 pip install -r requirements.txt            # pour lancer aussi les tests : pip install -r requirements-dev.txt
 python -m tools.create_admin TON-NOM            # le compte plateforme, une seule fois
 BASE_URL=https://ton-domaine uvicorn app.main:app --host 0.0.0.0 --port 8000
-pytest                                           # 131 tests
+pytest                                           # toute la suite de tests
 ```
 
 1. Ouvrir `/admin`, se connecter, **créer un restaurant** (nom, adresse, patron, nombre de cartes).
@@ -103,6 +103,7 @@ pytest                                           # 131 tests
 - [`docs/securite.md`](docs/securite.md) : menaces, protections (toutes testées), et ce qui reste à votre charge.
 - [`docs/deploiement.md`](docs/deploiement.md) : mise en ligne, sauvegardes, mises à jour, surveillance, **validation de FedaPay**, incidents, liste de contrôle.
 - [`docs/interface.md`](docs/interface.md) : design de l'interface (le ticket, la couleur du restaurant), composants communs, règles à garder.
+- [`docs/agents.md`](docs/agents.md) : les quatre agents de travail (testeur, relecteur, sécurité, développeur) et la commande `/revue`.
 
 ## Structure du dépôt
 
