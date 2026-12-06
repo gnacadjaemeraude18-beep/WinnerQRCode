@@ -13,7 +13,7 @@ import re
 import secrets
 import sqlite3
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +37,9 @@ STATIC = Path(__file__).parent / "static"
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 MAX_CODE_TRIES = 5
 MAX_PENDING_PER_PHONE = 3     # commandes non payées en même temps, par téléphone
+PRUNE_AT = 2000              # au-delà de ce nombre de compteurs en mémoire, on oublie les anciens
+MAX_PENDING_PER_CARD = 50     # commandes non payées en même temps, par carte (quel que soit le téléphone)
+MAX_PENDING_PER_RESTAURANT = 500   # idem pour tout un restaurant
 MAX_ORDERS_PER_10_MIN = 10    # frein contre les envois en rafale
 VISIT_HOURS = 12              # « mes commandes » : la visite en cours
 KITCHEN_FLOW = {"payee": "en_preparation", "en_preparation": "prete", "prete": "servie"}
@@ -51,8 +54,12 @@ PAGES = ("cuisine", "caisse", "patron", "comptes", "menu", "cartes", "historique
 SLUG_RE = r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
 
 
+# Un identifiant venu du navigateur ne peut pas dépasser ce que la base sait stocker : au-delà, réponse 422 claire.
+DbId = Annotated[int, Field(le=2**31)]
+
+
 class OrderLine(BaseModel):
-    item_id: int
+    item_id: DbId
     qty: int = Field(ge=1, le=20)
 
 
@@ -77,9 +84,9 @@ class PaymentChoiceIn(BaseModel):
 
 
 class LoginIn(BaseModel):
-    restaurant: str | None = None  # absent = compte de la plateforme
-    name: str
-    password: str
+    restaurant: str | None = Field(default=None, max_length=40)  # absent = compte de la plateforme
+    name: str = Field(max_length=80)
+    password: str = Field(max_length=200)
 
 
 class ChangePasswordIn(BaseModel):
@@ -97,7 +104,7 @@ class ItemIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     price: int = Field(ge=0, le=1_000_000)
     description: str = Field(default="", max_length=200)
-    category_id: int | None = None
+    category_id: DbId | None = None
 
 
 class ItemPatch(BaseModel):
@@ -105,7 +112,7 @@ class ItemPatch(BaseModel):
     price: int | None = Field(default=None, ge=0, le=1_000_000)
     available: bool | None = None
     description: str | None = Field(default=None, max_length=200)
-    category_id: int | None = None   # null explicite = « sans catégorie »
+    category_id: DbId | None = None   # null explicite = « sans catégorie »
 
 
 class CategoryIn(BaseModel):
@@ -113,7 +120,7 @@ class CategoryIn(BaseModel):
 
 
 class CategoryOrderIn(BaseModel):
-    ids: list[int] = Field(max_length=60)
+    ids: list[DbId] = Field(max_length=60)
 
 
 class RestaurantPatch(BaseModel):
@@ -231,7 +238,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.exception_handler(OverflowError)
     async def id_out_of_range(request: Request, exc: OverflowError):
-        # un identifiant plus grand que ce que la base sait stocker ne peut correspondre à rien
+        # Réservé aux identifiants placés dans l'URL (ex. /api/orders/99999999999999999999) : un nombre plus grand que
+        # ce que SQLite sait stocker ne peut correspondre à rien. Les nombres du corps de requête sont bornés par
+        # DbId (réponse 422) : ils n'arrivent donc jamais ici.
         return JSONResponse({"detail": "Introuvable"}, status_code=404)
 
     @app.exception_handler(Exception)
@@ -304,22 +313,29 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise
 
     # --- Authentification du personnel -------------------------------------
-    failures: dict[tuple, tuple[int, float]] = {}  # (restaurant, nom) -> (échecs, bloqué jusqu'à)
+    IP_WINDOW, IP_MAX_FAILURES = 600, 30            # 30 échecs en 10 minutes, tous comptes confondus
+    ACCOUNT_MAX_FAILURES = 20                       # 20 échecs en 10 minutes sur un compte, toutes adresses confondues
+    ADDRESS_MAX_FAILURES, ADDRESS_BLOCK_SECONDS = 5, 300   # 5 échecs sur un compte depuis une même adresse : 5 minutes
+    # (restaurant, nom, adresse) -> (échecs, bloqué jusqu'à, heure du dernier échec)
+    failures: dict[tuple, tuple[int, float, float]] = {}
+    account_failures: dict[tuple, list[float]] = {}  # (restaurant, nom) -> heures des échecs récents, toutes adresses
     ip_failures: dict[str, list[float]] = {}        # adresse IP -> heures des échecs récents
+    wh_hits: dict[str, list[float]] = {}            # restaurant -> heures des notifications reçues
+    app.state.counters = {"failures": failures, "account_failures": account_failures,
+                          "ip_failures": ip_failures, "wh_hits": wh_hits}   # lus par les tests
 
     def prune_attempts() -> None:
         """Ces compteurs vivent en mémoire : sans nettoyage, un attaquant qui invente des noms ou des adresses
-        les ferait grossir sans fin. Au-delà d'un seuil, on oublie ce qui est expiré."""
-        if len(failures) + len(ip_failures) < 2000:
+        les ferait grossir sans fin. Au-delà d'un seuil, on oublie ce qui est ancien (selon la DERNIÈRE activité :
+        un compteur encore actif n'est jamais effacé)."""
+        if len(failures) + len(account_failures) + len(ip_failures) + len(wh_hits) < PRUNE_AT:
             return
         now = time.time()
-        for k in [k for k, (_, until) in failures.items() if until < now]:
+        for k in [k for k, (_, until, last) in failures.items() if until < now and last < now - IP_WINDOW]:
             failures.pop(k, None)
-        for k in [k for k, v in ip_failures.items() if not any(t > now - IP_WINDOW for t in v)]:
-            ip_failures.pop(k, None)
-        for k in [k for k, v in wh_hits.items() if not any(t > now - 60 for t in v)]:
-            wh_hits.pop(k, None)
-    IP_WINDOW, IP_MAX_FAILURES = 600, 30            # 30 échecs en 10 minutes, tous comptes confondus
+        for table, window in ((account_failures, IP_WINDOW), (ip_failures, IP_WINDOW), (wh_hits, 60)):
+            for k in [k for k, v in table.items() if not any(t > now - window for t in v)]:
+                table.pop(k, None)
     SESSION_HOURS = 12
 
     def user_from_cookie(staff_session: str | None = Cookie(default=None)) -> sqlite3.Row:
@@ -376,18 +392,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/login")
     def login(body: LoginIn, request: Request, response: Response):
-        key = (body.restaurant or "", body.name)
+        account = (body.restaurant or "", body.name)
         ip = request.client.host if request.client else "inconnue"
+        key = (*account, ip)
         prune_attempts()
-        recent = [t for t in ip_failures.get(ip, []) if t > time.time() - IP_WINDOW]
-        if recent: ip_failures[ip] = recent
-        else: ip_failures.pop(ip, None)
+        now = time.time()
+        recent = [t for t in ip_failures.get(ip, []) if t > now - IP_WINDOW]
+        if recent:
+            ip_failures[ip] = recent
+        else:
+            ip_failures.pop(ip, None)
         if len(recent) >= IP_MAX_FAILURES:   # quelqu'un essaie beaucoup de comptes depuis la même adresse
             security_log.warning("connexions bloquées pour l'adresse %s (%d échecs)", ip, len(recent))
             raise HTTPException(429, "Trop d'essais depuis cette adresse. Réessayez dans quelques minutes.")
-        count, until = failures.get(key, (0, 0.0))
-        if until > time.time():
+        # Plafond du compte, toutes adresses confondues : freine une attaque répartie sur beaucoup d'adresses.
+        on_account = [t for t in account_failures.get(account, []) if t > now - IP_WINDOW]
+        if on_account:
+            account_failures[account] = on_account
+        else:
+            account_failures.pop(account, None)
+        if len(on_account) >= ACCOUNT_MAX_FAILURES:
+            security_log.warning("connexions bloquées pour le compte %r (%d échecs, plusieurs adresses)", account, len(on_account))
+            raise HTTPException(429, "Trop d'essais sur ce compte. Réessayez dans quelques minutes.")
+        # Blocage par (compte, adresse) : celui qui se trompe est bloqué, pas le vrai propriétaire qui écrit d'ailleurs.
+        count, until, _ = failures.get(key, (0, 0.0, 0.0))
+        if until > now:
             raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
+        if until:   # le blocage est terminé : on repart de zéro
+            failures.pop(key, None)
+            count = 0
         user = None
         if body.restaurant:
             user = conn.execute(
@@ -404,8 +437,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
             ok = False
         if not ok:
             count += 1
-            failures[key] = (count, time.time() + 300 if count >= 5 else 0.0)
-            ip_failures.setdefault(ip, []).append(time.time())
+            failures[key] = (count, now + ADDRESS_BLOCK_SECONDS if count >= ADDRESS_MAX_FAILURES else 0.0, now)
+            account_failures.setdefault(account, []).append(now)
+            ip_failures.setdefault(ip, []).append(now)
             security_log.warning("connexion échouée : restaurant=%r nom=%r adresse=%s", body.restaurant, body.name, ip)
             raise HTTPException(401, "Restaurant, nom ou mot de passe incorrect")
         failures.pop(key, None)
@@ -447,11 +481,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         première connexion. Il faut connaître l'actuel (ou le provisoire). Les autres appareils sont déconnectés."""
         ip = request.client.host if request.client else "inconnue"
         key = ("moi", str(user["id"]))
-        count, until = failures.get(key, (0, 0.0))
+        count, until, _ = failures.get(key, (0, 0.0, 0.0))
         if until > time.time():
             raise HTTPException(429, "Trop d'essais, réessayez dans quelques minutes")
+        if until:   # le blocage est terminé : on repart de zéro
+            count = 0
         if not verify_password(body.current_password, user["pw_salt"], user["pw_hash"]):
-            failures[key] = (count + 1, time.time() + 300 if count + 1 >= 5 else 0.0)
+            failures[key] = (count + 1, time.time() + 300 if count + 1 >= 5 else 0.0, time.time())
             security_log.warning("changement de mot de passe refusé (mot de passe actuel faux) : compte %s depuis %s", user["id"], ip)
             raise HTTPException(400, "Le mot de passe actuel est incorrect")
         failures.pop(key, None)
@@ -913,6 +949,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                                (sid,)).fetchone()[0]
         if waiting >= MAX_PENDING_PER_PHONE:
             raise HTTPException(429, f"Vous avez déjà {waiting} commandes à payer. Payez-les ou annulez-en une.")
+        # Le cookie « sid » se change en une seconde : on plafonne aussi par carte et par restaurant.
+        on_card = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? AND card_number = ? "
+                               "AND status = 'en_attente_paiement'", (c["restaurant_id"], c["number"])).fetchone()[0]
+        if on_card >= MAX_PENDING_PER_CARD:
+            raise HTTPException(429, "Cette carte a déjà trop de commandes à payer. Demandez de l'aide au personnel.")
+        in_restaurant = conn.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id = ? AND status = 'en_attente_paiement'",
+                                     (c["restaurant_id"],)).fetchone()[0]
+        if in_restaurant >= MAX_PENDING_PER_RESTAURANT:
+            raise HTTPException(429, "Trop de commandes attendent d'être payées. Demandez de l'aide au personnel.")
         recent = conn.execute("SELECT COUNT(*) FROM orders WHERE device_id = ? AND created_at > datetime('now', '-10 minutes')",
                               (sid,)).fetchone()[0]
         if recent >= MAX_ORDERS_PER_10_MIN:
@@ -1005,12 +1050,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     # --- Paiement ------------------------------------------------------------
     def mark_paid(order_id: int, method: str, cash_by: int | None = None,
-                  restaurant_id: int | None = None) -> bool:
+                  restaurant_id: int | None = None, commit: bool = True) -> bool:
+        # Espèces : l'encaissement doit encore être en place. S'il a été annulé entre-temps, le code ne règle rien.
+        received = " AND cash_received_by IS NOT NULL" if method == "cash" else ""
         cur = conn.execute(
             "UPDATE orders SET status='payee', paid_at=datetime('now'), payment_method=?, cash_by=? "
-            "WHERE id=? AND status='en_attente_paiement' AND (? IS NULL OR restaurant_id = ?)",
+            "WHERE id=? AND status='en_attente_paiement' AND (? IS NULL OR restaurant_id = ?)" + received,
             (method, cash_by, order_id, restaurant_id, restaurant_id))
-        conn.commit()
+        if commit:
+            conn.commit()
         return cur.rowcount == 1
 
     # --- Paiement en ligne -----------------------------------------------------------------------
@@ -1049,12 +1097,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
             security_log.error("paiement %s : montant ou devise inattendus (%s %s, attendu %s %s)",
                                pay["id"], st.amount, st.currency, pay["amount"], pay["currency"])
             with tx():
-                conn.execute("UPDATE payments SET status = 'paid_orphan' WHERE id = ?", (pay["id"],))
+                conn.execute("UPDATE payments SET status = 'paid_orphan' WHERE id = ? AND status = 'created'", (pay["id"],))
             return "paid_orphan"
-        settled = mark_paid(pay["order_id"], "mobile_money", None, pay["restaurant_id"])
+        # Une seule transaction : on réserve le paiement (« created » -> « paid »), puis on règle la commande.
+        # Si une autre vérification (webhook, suivi du client) est passée avant nous, la réservation échoue
+        # et on renvoie l'état qu'elle a écrit : elle ne peut jamais être écrasée.
         with tx():
-            conn.execute("UPDATE payments SET status = ?, paid_at = datetime('now') WHERE id = ?",
-                         ("paid" if settled else "paid_orphan", pay["id"]))
+            claimed = conn.execute("UPDATE payments SET status = 'paid', paid_at = datetime('now') "
+                                   "WHERE id = ? AND status = 'created'", (pay["id"],)).rowcount == 1
+            settled = claimed and mark_paid(pay["order_id"], "mobile_money", None, pay["restaurant_id"], commit=False)
+            if claimed and not settled:
+                conn.execute("UPDATE payments SET status = 'paid_orphan' WHERE id = ?", (pay["id"],))
+        if not claimed:
+            return conn.execute("SELECT status FROM payments WHERE id = ?", (pay["id"],)).fetchone()[0]
         if not settled:   # la commande était déjà réglée autrement (espèces…) : argent à rembourser, jamais ignoré
             security_log.error("paiement %s reçu pour la commande %s déjà réglée : à rembourser", pay["id"], pay["order_id"])
         return "paid" if settled else "paid_orphan"
@@ -1069,25 +1124,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
         for pay in rows:
             reconcile(pay)
 
-    wh_hits: dict[str, list[float]] = {}   # restaurant -> heures des notifications reçues
-
     @app.post("/api/payments/webhook/{slug}")
     async def payment_webhook(slug: str, request: Request):
         """Notification du service de paiement. Elle ne prouve RIEN : elle sert seulement à déclencher la vérification
         auprès du service lui-même. Réponses volontairement uniformes pour ne rien révéler."""
-        now = time.time()
-        prune_attempts()
-        hits = [t for t in wh_hits.get(slug, []) if t > now - 60]
-        if len(hits) >= 60:
-            raise HTTPException(429, "Trop de notifications")
-        wh_hits[slug] = hits + [now]
+        r = conn.execute("SELECT id FROM restaurants WHERE slug = ?", (slug,)).fetchone()
+        if r:   # seuls les restaurants qui existent sont comptés : un anonyme ne peut pas remplir la mémoire
+            now = time.time()
+            prune_attempts()
+            hits = [t for t in wh_hits.get(slug, []) if t > now - 60]
+            if len(hits) >= 60:
+                raise HTTPException(429, "Trop de notifications")
+            wh_hits[slug] = hits + [now]
         try:
             payload = json.loads(await request.body())
         except ValueError:
             payload = None
         if not isinstance(payload, dict):
             raise HTTPException(400, "Notification illisible")
-        r = conn.execute("SELECT id FROM restaurants WHERE slug = ?", (slug,)).fetchone()
         settings = pay_settings(r["id"]) if r else None
         if not settings or settings["provider"] not in app.state.providers:
             raise HTTPException(404, "Inconnu")
@@ -1346,12 +1400,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not o or o["status"] not in KITCHEN_FLOW:
             raise HTTPException(400, "Commande inexistante ou non payée")
         if seen is not None and seen != o["status"]:
-            raise HTTPException(409, "Cette commande a déjà avancé")
+            raise HTTPException(409, "L'écran vient d'être mis à jour : cette commande a déjà avancé.")
         new = KITCHEN_FLOW[o["status"]]
         cur = conn.execute("UPDATE orders SET status=? WHERE id=? AND status=?", (new, order_id, o["status"]))
         conn.commit()
         if cur.rowcount != 1:
-            raise HTTPException(409, "Cette commande a déjà avancé")
+            raise HTTPException(409, "L'écran vient d'être mis à jour : cette commande a déjà avancé.")
         return {"order_id": order_id, "status": new}
 
     # --- Tableau de bord du patron -----------------------------------------

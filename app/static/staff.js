@@ -41,7 +41,11 @@ function buildShell() {
 }
 
 // La couleur du restaurant, déjà vérifiée côté serveur pour les contrastes (clair et sombre).
+// Ce qui vient du navigateur (localStorage) n'est jamais fiable : chaque couleur doit être « #rrggbb », sinon on ne touche à rien.
+const HEX = /^#[0-9a-f]{6}$/i;
+const validTheme = (t) => !!t && ["light", "dark"].every((m) => t[m] && ["accent", "accent_fg", "accent_soft"].every((k) => typeof t[m][k] === "string" && HEX.test(t[m][k])));
 function setTheme(theme) {
+  if (!validTheme(theme)) return;
   const vars = (k) => `--accent:${k.accent};--accent-fg:${k.accent_fg};--accent-soft:${k.accent_soft};`;
   let st = document.getElementById("brand-style");
   if (!st) { st = el("style"); st.id = "brand-style"; document.head.append(st); }
@@ -86,7 +90,11 @@ async function api(path, opts = {}) {
     const empty = el("div", "empty"); empty.append(el("b", "", "Accès refusé"), "Votre rôle ne donne pas accès à cette page.");
     document.getElementById("main").replaceChildren(empty); throw new Error("refusé");
   }
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  if (!r.ok) {
+    const e = new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    e.status = r.status;   // permet à l'écran de distinguer un conflit (409) d'une session expirée ou d'une panne
+    throw e;
+  }
   return r.json();
 }
 
@@ -175,5 +183,5 @@ function labelFields(root) {
 new MutationObserver((muts) => { for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) labelFields(n); }).observe(document.body, { childList: true, subtree: true });
 
 // Les couleurs du restaurant, mémorisées après la première connexion : l'écran de connexion est déjà à ses couleurs.
-try { const saved = JSON.parse(localStorage.getItem("brand:" + SLUG) || "null"); if (saved && saved.light && saved.dark) setTheme(saved); } catch (e) { /* rien de mémorisé */ }
+try { const saved = JSON.parse(localStorage.getItem("brand:" + SLUG) || "null"); setTheme(saved); } catch (e) { /* rien de mémorisé */ }
 buildShell();

@@ -1,6 +1,8 @@
 """Accès SQLite et schéma (une base partagée, chaque donnée porte son restaurant_id)."""
+import os
 import sqlite3
 import threading
+import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -187,7 +189,6 @@ class MigrationError(RuntimeError):
 def safety_copy(conn, label: str) -> str | None:
     """Copie de sécurité autonome (un seul fichier) à côté de la base, avant une opération irréversible.
     Renvoie le nom du fichier, ou None pour une base vide ou en mémoire."""
-    import os
     path = conn.execute("PRAGMA database_list").fetchone()[2]
     if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
@@ -196,13 +197,10 @@ def safety_copy(conn, label: str) -> str | None:
 
 def _backup_before_migration(conn, path: str, version) -> str | None:
     """Copie de sécurité à côté de la base, avant de la modifier. Rien à faire pour une base vide."""
-    import os
-    import time as _time
     if not path or path == ":memory:" or not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
-    target = f"{path}.avant-{version}-{_time.strftime('%Y%m%d-%H%M%S')}"
-    import sqlite3 as _sqlite3
-    dest = _sqlite3.connect(target)
+    target = f"{path}.avant-{version}-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest = sqlite3.connect(target)
     try:
         conn._conn().backup(dest)
         dest.execute("PRAGMA journal_mode = DELETE")   # un seul fichier autonome, sans fichiers annexes -wal / -shm

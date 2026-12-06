@@ -44,7 +44,7 @@ def qr_png(url: str, logo: bytes | None = None) -> bytes:
     if logo:
         try:
             mark = _open(logo).convert("RGBA")
-        except (BadImage, OSError, ValueError):
+        except (BadImage, OSError, ValueError, Image.DecompressionBombError):   # image piégée : QR code simple
             mark = None
     qr = qrcode.QRCode(error_correction=ERROR_CORRECT_H if mark else ERROR_CORRECT_M, box_size=10, border=4)
     qr.add_data(url)

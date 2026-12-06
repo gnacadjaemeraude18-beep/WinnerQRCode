@@ -10,7 +10,12 @@ const LATE_AFTER = [10, 20];
 async function advance(id, btn, seen) {
   btn.disabled = true;
   try { await api(`/api/kitchen/${id}/next?seen=${encodeURIComponent(seen)}`, { method: "POST" }); await load(); }
-  catch (e) { btn.disabled = false; await load(); }   // 409 : la commande a déjà avancé, on réaffiche l'état réel
+  catch (e) {
+    btn.disabled = false;
+    if (e.status !== 409) { alert_note(e.message || "L'action a échoué. Réessayez."); return; }   // session expirée, réseau : on le dit
+    alert_note(e.message);   // 409 : la commande a déjà avancé, on réaffiche l'état réel
+    await load();
+  }
 }
 
 function ticket(o, action) {
