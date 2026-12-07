@@ -1,6 +1,7 @@
-# Les quatre agents du projet
+# Les agents du projet
 
-Quatre agents spécialisés vivent dans le dépôt (`.claude/agents/`). Ils s'utilisent avec Claude Code et se suivent **dans cet ordre** :
+Cinq agents spécialisés vivent dans le dépôt (`.claude/agents/`) : quatre pour la revue, un pour l'interface. Ils s'utilisent avec Claude Code.
+Les quatre agents de revue se suivent **dans cet ordre** :
 
 ```
 testeur  →  relecteur  ┐
@@ -14,6 +15,12 @@ testeur  →  relecteur  ┐
 | **relecteur** | Relit : justesse, cohérence, simplicité | Lire, comparer, citer `fichier:ligne` | Modifier quoi que ce soit (outils de lecture seule) |
 | **sécurité** | Cherche les failles exploitables | Lire, lancer `ruff`, `bandit`, `pip-audit` | Modifier quoi que ce soit ; afficher un secret |
 | **développeur** | Applique les corrections des trois rapports | Modifier le code, les tests, la documentation, faire des commits | Pousser, créer une branche, décider d'un choix de produit |
+| **frontend** | Conçoit et écrit l'interface (méthode Frontend Design) | Modifier `app/static/` et `docs/interface.md`, lancer l'application et la photographier | Toucher au code serveur ; intégrer son travail sans accord ; changer l'identité visuelle validée |
+
+Le **frontend** est à part : il ne fait pas partie de la chaîne de revue. On l'appelle pour créer ou améliorer une page, un composant ou le style
+(« Utilise l'agent frontend pour la page de suivi de commande »). Il travaille dans une copie séparée du dépôt, vérifie ses pages dans un vrai navigateur
+(téléphone, paysage, clair, sombre, texte à 200 %, plusieurs couleurs de logo) et rend des **captures** : c'est vous qui décidez de ce qui est intégré.
+La règle « une faille se corrige sans demander » ne s'applique pas à lui, car un changement de design n'est pas une faille.
 
 Le testeur passe en premier : on veut un état des tests avant de relire. Le relecteur et l'agent sécurité lisent en parallèle
 (ils ne modifient rien, ils ne se gênent pas). Le développeur passe en dernier, avec les trois rapports sous les yeux.

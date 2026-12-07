@@ -46,7 +46,9 @@ que les commandes **payées**. Plusieurs restaurants par installation, chacun is
   (suppression ou migration de données existantes, changement d'une clé ou d'un mot de passe réels), pour ajouter un service externe ou une
   dépendance, et pour tout changement qui n'est pas la correction d'une faille.
 
-## Les quatre agents
+## Les agents
 
-`testeur`, `relecteur`, `securite`, `developpeur` (dossier `.claude/agents/`), enchaînés par la commande `/revue`.
-Voir `docs/agents.md`.
+Dossier `.claude/agents/`. Quatre agents de revue, enchaînés par la commande `/revue` : `testeur`, `relecteur`, `securite`, `developpeur`.
+Un agent de conception : `frontend` (méthode Frontend Design d'Anthropic), pour créer ou améliorer l'interface, **hors** de la chaîne de revue.
+Il travaille dans une copie séparée du dépôt, montre des captures, et n'intègre rien sans accord de l'utilisateur : la règle « faille corrigée sans demander »
+ne s'applique pas à lui. Voir `docs/agents.md`.
