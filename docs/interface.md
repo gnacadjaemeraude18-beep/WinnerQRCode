@@ -12,7 +12,7 @@ Toutes les pages sont du HTML, du CSS et du JavaScript simples, sans outil de co
 ## La direction
 
 Chaleureuse et vive, comme une application de restauration : de grands blocs de couleur, des titres expressifs, des formes
-arrondies, des prix en bleu. Choisie avec l'aide de la base de recommandations de UI UX Pro Max (style « Vibrant & Block-based »).
+arrondies, des prix en gras. Choisie avec l'aide de la base de recommandations de UI UX Pro Max (style « Vibrant & Block-based »).
 
 - **La couleur du restaurant porte l'interface.** Le serveur la déduit du logo et vérifie les contrastes en clair et en
   sombre ; `staff.js` et `client.js` l'injectent dans `--accent`, `--accent-fg`, `--accent-soft`. Elle sert aux boutons, à
@@ -27,9 +27,24 @@ arrondies, des prix en bleu. Choisie avec l'aide de la base de recommandations d
 
 ## L'écran du client
 
-Un bandeau d'accueil aux couleurs du restaurant : logo, nom, numéro de carte, une phrase selon le mode de service (à table ou
-au comptoir) et les moyens de paiement acceptés (espèces, Mobile Money si activé). Seule la barre des catégories reste collée
-en haut pendant le défilement. Un plat sans photo montre son initiale sur un dégradé de la couleur du restaurant.
+Direction « application de commande vive, la photo d'abord ».
+
+- **Un bloc de la couleur du restaurant** en haut (logo, nom, numéro de carte, moyens de paiement). Il se réduit au nom
+  quand on est sur « Mes commandes ».
+- **Les plats sont des cartes en grille** (2 colonnes sur téléphone, plus sur grand écran) : la photo d'abord, puis le nom,
+  la description et le prix. Le premier plat de chaque catégorie est en grand. Le bouton rond « + » est posé sur la photo et
+  devient « − 2 + » une fois le plat choisi. Un plat sans photo (ou dont la photo ne charge pas) montre une illustration :
+  un disque de la couleur du restaurant, une icône (assiette, verre, glace, burger) choisie d'après le nom du plat.
+- **Le panier est une feuille du bas** (`role="dialog"`) : lignes modifiables, choix du paiement en deux grandes tuiles,
+  total et bouton « Commander pour X F ». Le reste de la page est rendu inerte (`inert`), Échap la ferme, le focus y entre
+  et revient au panier flottant.
+- **Le suivi est un grand bloc par commande** : l'état en gros titre, une grande icône (la casserole fume pendant la
+  préparation, la cloche sonne une fois quand c'est prêt), le montant en gros quand il faut payer, le numéro de carte en gros
+  quand c'est prêt, puis la frise Payée / En préparation / Prête / Servie. Une commande servie se réduit à une ligne.
+- **Icônes** : un seul jeu en SVG en ligne, dessiné pour le projet (trait de 2, coins ronds), dans `client.js` (`ICONS`).
+  Toujours `aria-hidden` : le sens est dit par le texte à côté.
+- Les prix sont en couleur de texte normale (plus de bleu) : une couleur de logo bleue ne doit pas entrer en conflit.
+- L'anneau de focus est de la couleur du texte (`--fg`) et non de l'accent, pour rester visible avec un logo jaune ou gris.
 
 ## La carte QR imprimable
 

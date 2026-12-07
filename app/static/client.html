@@ -8,22 +8,31 @@
 <link rel="stylesheet" href="/static/client.css">
 </head>
 <body>
+<a class="skip" href="#main">Aller au menu</a>
 <header class="top">
-  <div class="brand">
-    <img id="logo" class="logo" alt="" hidden>
-    <h1 id="restaurant" translate="no">&nbsp;</h1>
-    <span class="chip" id="card"></span>
+  <div class="in">
+    <div class="brand">
+      <img id="logo" class="logo" alt="" hidden>
+      <h1 id="restaurant" translate="no">&nbsp;</h1>
+      <span class="chip" id="card"></span>
+    </div>
+    <p class="welcome" id="welcome"></p>
+    <ul class="accepts" id="accepts" aria-label="Moyens de paiement acceptés"></ul>
   </div>
-  <p class="welcome" id="welcome"></p>
-  <ul class="accepts" id="accepts" aria-label="Moyens de paiement acceptés"></ul>
 </header>
 <nav class="cats" id="cats" aria-label="Catégories" hidden></nav>
-<main id="main" aria-live="polite"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main>
+<main id="main" tabindex="-1">
+  <div class="grid" aria-hidden="true">
+    <div class="skel big"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div>
+  </div>
+</main>
 <div id="cartbar" class="cartbar" hidden></div>
-<nav class="nav" id="nav" hidden>
-  <button id="tab-menu" type="button">Menu</button>
-  <button id="tab-orders" type="button">Mes commandes <span class="badge" id="badge" hidden></span></button>
+<nav class="nav" id="nav" aria-label="Navigation" hidden>
+  <button id="tab-menu" type="button"></button>
+  <button id="tab-orders" type="button"></button>
 </nav>
+<div id="sheet" class="sheet-wrap" hidden></div>
+<div id="live" class="sr" role="status" aria-live="polite"></div>
 <script src="/static/client.js"></script>
 </body>
 </html>
