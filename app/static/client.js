@@ -25,6 +25,12 @@ const ICONS = {
   burger: ["M4 11a8 7 0 0 1 16 0z", "M3 15h18", "M4 19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1H4z"],
   store: ["M4 9l1-5h14l1 5", "M4 9a2.5 2.5 0 0 0 5 0 2.5 2.5 0 0 0 5 0 2.5 2.5 0 0 0 5 0", "M5 12v8h14v-8", "M10 20v-5h4v5"],
   ticket: ["M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z", "M13 6v12"],
+  drumstick: ["M10.5 13.5C7.5 10.5 8 6.5 11.5 4.5S19 3 20.5 7 19 14 15 15.5c-1.7.6-3.2-.4-4.5-2z", "M10.5 13.5 6.5 17.5", "M6.5 17.5a1.6 1.6 0 0 0-2.7-.7 1.6 1.6 0 0 0 .9 2.7 1.6 1.6 0 0 0 2.7.9 1.6 1.6 0 0 0 .7-2.7"],
+  fish: ["M2 12c3-4.5 8-6 12-3.5L19 6v12l-5-2.5C10 18 5 16.5 2 12z", "M7.5 11.5h.01"],
+  bowl: ["M3 11h18a8 8 0 0 1-8 8h-2a8 8 0 0 1-8-8z", "M9 21h6", "M8 7.5c0-1.5 1.5-1.5 1.5-3", "M13 7.5c0-1.5 1.5-1.5 1.5-3"],
+  bottle: ["M10 2h4v4l2 3v11a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V9l2-3z", "M8 14h8"],
+  cup: ["M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z", "M16 10.5h1.5a2.5 2.5 0 0 1 0 5H16", "M8 3v2", "M12 3v2"],
+  donut: ["M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0", "M9.5 12a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0", "M12 5.5v.01", "M17 8l-.01.01", "M7 8l.01.01"],
   clock: ["M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0", "M12 7v5l3 2"],
 };
 function svgEl(tag, attrs) { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; }
@@ -33,20 +39,37 @@ function icon(name, cls) {   // décorative : cachée aux lecteurs d'écran (le 
   for (const d of ICONS[name]) s.append(svgEl("path", { d }));
   return s;
 }
-// L'icône d'un plat sans photo, d'après son nom puis sa catégorie.
+// L'icône d'un plat sans photo : d'après les mots de son nom (sans accents ni majuscules, au singulier ou au pluriel), puis sa catégorie.
+// Les mots sont comparés entiers : « gâteau » ne doit pas passer pour de l'eau.
+const FAMILIES = [
+  ["burger", "burger sandwich hotdog pizza panini tacos shawarma wrap"],
+  ["fish", "poisson capitaine thon sole carpe silure crevette gambas calamar"],
+  ["drumstick", "poulet poule pintade cuisse aile brochette viande boeuf porc agouti mouton grillade braise braisee"],
+  ["cone", "glace sorbet"],
+  ["donut", "beignet gateau crepe donut cake cookie biscuit tarte"],
+  ["bottle", "eau biere vin champagne coca fanta sprite bouteille"],
+  ["cup", "cafe the chocolat tisane infusion"],
+  ["glass", "jus bissap soda cocktail gingembre lait smoothie limonade"],
+  ["bowl", "riz pate sauce soupe ragout haricot igname atieke attieke gboma akassa amiwo spaghetti couscous"],
+];
+const wordsOf = (s) => String(s || "").toLowerCase().replace(/\u0153/g, "oe").normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z]+/).filter(Boolean)
+  .map((w) => (w.length > 3 && /[sx]$/.test(w) ? w.slice(0, -1) : w));
 function dishIcon(d, cat) {
-  const t = `${d.name} ${cat || ""}`.toLowerCase();
-  if (/burger|sandwich|hot.?dog|pizza/.test(t)) return "burger";
-  if (/boisson|jus|eau|bissap|bière|biere|soda|café|cafe|thé|vin|lait|cocktail|gingembre/.test(t)) return "glass";
-  if (/dessert|glace|gâteau|gateau|beignet|crêpe|crepe|sucr|fruit/.test(t)) return "cone";
+  const w = wordsOf(d.name);
+  for (const [ic, list] of FAMILIES) if (wordsOf(list).some((k) => w.includes(k))) return ic;
+  const c = wordsOf(cat);
+  if (c.includes("boisson")) return "glass";
+  if (c.includes("dessert")) return "cone";
   return "plate";
 }
-function illustration(name, seed) {   // un disque de la couleur du restaurant, l'icône dessus, quelques ronds de décor
+// Une vignette : un disque de la couleur du restaurant, l'icône dessus, un sol discret en bas, quelques ronds de décor qui changent d'un plat à l'autre.
+function illustration(name, seed) {
   const s = svgEl("svg", { viewBox: "0 0 160 120", class: "art", "aria-hidden": "true", focusable: "false", preserveAspectRatio: "xMidYMid slice" });
-  const o = [[18, 22, 10], [142, 98, 14], [134, 20, 6], [24, 96, 7]][seed % 4];
-  s.append(svgEl("circle", { class: "ring", cx: 80, cy: 60, r: 52 }), svgEl("circle", { class: "disc", cx: 80, cy: 60, r: 40 }),
-    svgEl("circle", { class: "dot", cx: o[0], cy: o[1], r: o[2] }), svgEl("circle", { class: "dot", cx: 160 - o[0], cy: 120 - o[1], r: o[2] * .6 }));
-  const g = svgEl("svg", { x: 56, y: 36, width: 48, height: 48, viewBox: "0 0 24 24" });
+  const o = [[18, 28, 10], [142, 92, 12], [136, 30, 7], [26, 90, 8]][seed % 4], flip = seed % 2;
+  s.append(svgEl("rect", { class: "floor", x: 0, y: 86, width: 160, height: 34 }),
+    svgEl("circle", { class: "ring", cx: 80, cy: 60, r: 52 }), svgEl("circle", { class: "disc", cx: 80, cy: 60, r: 40 }),
+    svgEl("circle", { class: "dot", cx: flip ? 160 - o[0] : o[0], cy: o[1], r: o[2] }), svgEl("circle", { class: "dot", cx: flip ? o[0] : 160 - o[0], cy: 120 - o[1], r: o[2] * .6 }));
+  const g = svgEl("svg", { x: 54, y: 34, width: 52, height: 52, viewBox: "0 0 24 24" });
   for (const d of ICONS[name]) g.append(svgEl("path", { d, class: "glyph" }));
   s.append(g);
   return s;
@@ -76,6 +99,7 @@ const live = (text) => { $("live").textContent = text; };
 
 function setCart(id, delta) {
   cart[id] = Math.max(0, Math.min(20, (cart[id] || 0) + delta)); if (!cart[id]) delete cart[id]; note = null;
+  const d = menu.find((m) => m.id === id); if (d) live(cart[id] ? `${d.name} : ${cart[id]} dans la commande.` : `${d.name} retiré de la commande.`);
   if (!cartCount() && view === "pay") view = "menu";
   render();
 }
@@ -87,7 +111,7 @@ function stepper(d, flat) {
   if (cart[d.id]) {
     const minus = el("button"); minus.type = "button"; minus.append(icon("minus")); minus.setAttribute("aria-label", `Retirer ${d.name}`); minus.onclick = () => setCart(d.id, -1);
     keyBtn(minus, `minus-${flat ? "c" : "m"}${d.id}`);
-    const q = el("span", "qty", String(cart[d.id])); q.setAttribute("aria-label", `${cart[d.id]} dans la commande`);
+    const q = el("span", "qty", String(cart[d.id])); q.append(el("span", "sr", " dans la commande"));
     st.append(minus, q, plus);
   } else { st.classList.add("add"); st.append(plus); }
   return st;
@@ -409,7 +433,7 @@ function fatal(text) { $("main").replaceChildren(el("p", "fatal", text)); }
   catch (e) { fatal("Scannez de nouveau le QR code de votre carte pour commander."); return; }
   $("restaurant").textContent = session.restaurant; $("card").textContent = `Carte ${session.card}`; document.title = session.restaurant;
   applyTheme(session.theme);
-  $("welcome").textContent = session.service_mode === "comptoir" ? "Commandez ici, puis récupérez votre commande au comptoir." : "Commandez depuis votre table : on vous apporte tout.";
+  $("welcome").textContent = session.service_mode === "comptoir" ? "Au comptoir" : "À table";
   for (const [label, ic] of [["Espèces", "cash"], ...(session.mobile_money ? [["Mobile Money", "phone"]] : [])]) { const li = el("li"); li.append(icon(ic, "sm"), el("span", "", label)); $("accepts").append(li); }
   if (session.logo) { const l = $("logo"); l.src = session.logo; l.hidden = false; }
   // la navigation : une icône et un mot

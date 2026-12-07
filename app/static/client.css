@@ -38,31 +38,33 @@ h1, h2, h3, p { margin: 0; }
 .muted { color: var(--muted); } .center { text-align: center; } .small { font-size: .9rem; }
 [hidden] { display: none !important; }
 
-/* le bloc du restaurant : la couleur du logo, franche, avec son nom en très grand */
-.top { background: var(--accent); color: var(--accent-fg); padding: calc(14px + env(safe-area-inset-top, 0px)) 0 16px; border-radius: 0 0 var(--r-xl) var(--r-xl); }
-.in { max-width: 64rem; margin: 0 auto; padding: 0 var(--pad); }
-.brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
-.brand .logo { height: 56px; width: 56px; object-fit: contain; border-radius: var(--r-lg); flex: none; background: #fff; padding: 5px; }
-.top h1 { font: 800 clamp(1.7rem, 1.3rem + 2vw, 2.4rem)/1.02 var(--display); letter-spacing: -0.04em; flex: 1 1 7rem; min-width: 0; }
-.chip { flex: none; align-self: flex-start; padding: 4px 12px; border-radius: 999px; border: 2px solid var(--accent-fg); font-weight: 700; font-size: .9rem; white-space: nowrap; }
-.welcome { margin-top: 10px; font-size: 1.0625rem; font-weight: 600; max-width: 28rem; }
-.on-orders .welcome, .on-orders .accepts { display: none; }
-.accepts { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 10px 0 0; padding: 0; }
+/* le bandeau du restaurant : compact, la couleur du logo. Une ligne (logo, nom, carte) et une ligne (service, paiements) ;
+   sur écran large tout tient sur une seule ligne. Le menu garde ainsi sa place. */
+.top { background: var(--accent); color: var(--accent-fg); padding: calc(10px + env(safe-area-inset-top, 0px)) 0 12px; border-radius: 0 0 var(--r-xl) var(--r-xl); }
+.in { max-width: 64rem; margin: 0 auto; padding: 0 var(--pad); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.brand { display: flex; align-items: center; gap: 10px 12px; flex: 1 1 15rem; min-width: 0; }
+.brand .logo { height: 44px; width: 44px; object-fit: contain; border-radius: var(--r); flex: none; background: #fff; padding: 4px; }
+.top h1 { font: 800 clamp(1.4rem, 1.15rem + 1.2vw, 1.9rem)/1.05 var(--display); letter-spacing: -0.035em; flex: 1 1 5rem; min-width: 0; }
+.chip { flex: none; padding: 3px 12px; border-radius: 999px; border: 2px solid var(--accent-fg); font-weight: 700; font-size: .9rem; white-space: nowrap; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.welcome { font-size: .95rem; font-weight: 700; }
+.on-orders .meta { display: none; }
+.accepts { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .accepts:empty { display: none; }
-.accepts li { display: flex; align-items: center; gap: 6px; padding: 5px 12px 5px 10px; border-radius: 999px; border: 2px solid var(--accent-fg); font-size: .9rem; font-weight: 700; }
+.accepts li { display: flex; align-items: center; gap: 6px; padding: 3px 11px 3px 9px; border-radius: 999px; border: 2px solid var(--accent-fg); font-size: .85rem; font-weight: 700; }
 
 /* catégories : collées en haut pendant le défilement */
-.cats { position: sticky; top: 0; z-index: 6; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: calc(10px + env(safe-area-inset-top, 0px)) var(--pad) 10px; background: var(--bg); }
+.cats { position: sticky; top: 0; z-index: 6; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: calc(8px + env(safe-area-inset-top, 0px)) var(--pad) 8px; background: var(--bg); }
 .cats::-webkit-scrollbar { display: none; }
 .cats button { flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px 0 12px; border-radius: 999px; background: var(--surface); color: var(--fg); border: 2px solid var(--line-strong); font-weight: 700; }
 .cats button[aria-current="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 @media (min-width: 1024px) { .cats { justify-content: center; } }
 
-main { max-width: 64rem; margin: 0 auto; padding: 14px var(--pad) 16px; outline: none; }
-h2 { font: 800 1.6rem/1.1 var(--display); letter-spacing: -0.03em; }
+main { max-width: 64rem; margin: 0 auto; padding: 6px var(--pad) 16px; outline: none; }
+h2 { font: 800 1.5rem/1.1 var(--display); letter-spacing: -0.03em; }
 .group { scroll-margin-top: 76px; }
 .group + .group { margin-top: 30px; }
-.group > h2 { margin-bottom: 14px; }
+.group > h2 { margin-bottom: 10px; }
 
 /* boutons */
 button { font: 700 1rem var(--sans); cursor: pointer; border: 2px solid transparent; border-radius: var(--r); min-height: 52px; padding: 0 20px; background: var(--accent); color: var(--accent-fg); display: inline-flex; align-items: center; justify-content: center; gap: 10px; transition: background-color .15s ease, border-color .15s ease, filter .15s ease, color .15s ease; }
@@ -87,6 +89,7 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 .dish.big .media { aspect-ratio: 16 / 9; }
 .media img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 .media .art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.art .floor { fill: var(--accent); opacity: .08; }
 .art .disc { fill: var(--accent); }
 .art .ring { fill: none; stroke: var(--accent); stroke-width: 2; opacity: .45; }
 .art .dot { fill: var(--accent); opacity: .3; }
@@ -177,19 +180,17 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 @media (min-width: 900px) { .orders { max-width: 40rem; margin: 0 auto; } }
 .order { background: var(--surface); border-radius: var(--r-xl); border: 1px solid var(--line); overflow: hidden; }
 .hero { background: var(--accent); color: var(--accent-fg); padding: 20px; display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: center; }
+.hero > * { min-width: 0; overflow-wrap: anywhere; }
 .hero .meta { grid-column: 1 / -1; font-size: .95rem; font-weight: 700; }
-.hero h3 { font: 800 clamp(1.9rem, 1.4rem + 3vw, 2.5rem)/1.02 var(--display); letter-spacing: -0.035em; }
+.hero h3 { grid-column: 1 / -1; font: 800 clamp(1.5rem, 1.2rem + 3vw, 2.5rem)/1.05 var(--display); letter-spacing: -0.035em; }
 .hero p { grid-column: 1; font-size: 1.0625rem; font-weight: 550; }
 .hero .amount { grid-column: 1; font: 800 2.9rem/1 var(--display); letter-spacing: -0.04em; font-variant-numeric: tabular-nums; margin-top: 4px; }
-.hero .art-wrap { grid-column: 2; grid-row: 2 / span 3; align-self: center; width: 84px; height: 84px; border-radius: 50%; background: var(--accent-fg); color: var(--accent); display: grid; place-items: center; }
+.hero .art-wrap { grid-column: 2; grid-row: 3; align-self: center; width: 84px; height: 84px; border-radius: 50%; background: var(--accent-fg); color: var(--accent); display: grid; place-items: center; }
 .hero .art-wrap .ic { width: 2.8rem; height: 2.8rem; stroke-width: 1.8; }
 .hero .cardno { grid-column: 1 / -1; margin-top: 8px; display: inline-flex; align-items: baseline; gap: 8px; font-weight: 700; }
 .hero .cardno b { font: 800 2.4rem/1 var(--display); font-variant-numeric: tabular-nums; border: 2px solid var(--accent-fg); border-radius: var(--r); padding: 4px 14px; }
-.steam { stroke-width: 1.6; opacity: 1; }
+.steam { stroke-width: 1.6; }   /* la vapeur de la casserole est dessinée, fixe : pas de boucle à côté du texte */
 @media (prefers-reduced-motion: no-preference) {
-  .hero.cooking .steam { animation: steam 2.2s ease-in-out infinite; }
-  .hero.cooking .steam.s2 { animation-delay: .5s; } .hero.cooking .steam.s3 { animation-delay: 1s; }
-  @keyframes steam { 0%, 100% { opacity: .15; transform: translateY(2px); } 50% { opacity: 1; transform: translateY(-1px); } }
   .hero.fresh.ready .art-wrap .ic { transform-origin: 50% 12%; animation: ring .9s ease-in-out 1; }
   @keyframes ring { 15% { transform: rotate(16deg); } 35% { transform: rotate(-14deg); } 55% { transform: rotate(9deg); } 75% { transform: rotate(-5deg); } }
   .hero.fresh .art-wrap { animation: pop .35s cubic-bezier(.2, 1.4, .4, 1) 1; } @keyframes pop { from { transform: scale(.6); opacity: 0; } }
@@ -236,9 +237,8 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 
 /* paysage : tout est plus bas, le contenu reste lisible */
 @media (max-height: 500px) {
-  .top { padding-top: calc(10px + env(safe-area-inset-top, 0px)); padding-bottom: 14px; }
-  .brand .logo { height: 48px; width: 48px; }
-  .welcome { margin-top: 8px; } .accepts { margin-top: 8px; }
+  .top { padding-top: calc(8px + env(safe-area-inset-top, 0px)); padding-bottom: 10px; }
+  .cats { padding-top: calc(4px + env(safe-area-inset-top, 0px)); padding-bottom: 4px; }
   .nav button { min-height: 46px; } .nav { padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px)); }
   .cartbar button { min-height: 54px; }
   .sheet { max-height: 100vh; max-height: 100dvh; }

@@ -29,17 +29,20 @@ arrondies, des prix en gras. Choisie avec l'aide de la base de recommandations d
 
 Direction « application de commande vive, la photo d'abord ».
 
-- **Un bloc de la couleur du restaurant** en haut (logo, nom, numéro de carte, moyens de paiement). Il se réduit au nom
-  quand on est sur « Mes commandes ».
+- **Un bandeau compact de la couleur du restaurant** en haut (environ 105 px sur un téléphone) : une ligne avec le logo, le
+  nom et le numéro de carte, une ligne avec « À table » ou « Au comptoir » et les moyens de paiement acceptés. Sur grand écran
+  tout tient sur une ligne. Il se réduit au nom et à la carte quand on est sur « Mes commandes ».
 - **Les plats sont des cartes en grille** (2 colonnes sur téléphone, plus sur grand écran) : la photo d'abord, puis le nom,
   la description et le prix. Le premier plat de chaque catégorie est en grand. Le bouton rond « + » est posé sur la photo et
   devient « − 2 + » une fois le plat choisi. Un plat sans photo (ou dont la photo ne charge pas) montre une illustration :
-  un disque de la couleur du restaurant, une icône (assiette, verre, glace, burger) choisie d'après le nom du plat.
+  un disque de la couleur du restaurant sur un sol discret, avec une icône choisie d'après les mots du nom du plat (burger,
+  poisson, poulet et viandes, bol pour riz, pâtes et sauces, verre, bouteille, tasse, glace, beignet et gâteau), puis d'après
+  la catégorie, sinon l'assiette. Les mots sont comparés entiers (`FAMILIES` dans `client.js`) : « gâteau » n'est pas de l'eau.
 - **Le panier est une feuille du bas** (`role="dialog"`) : lignes modifiables, choix du paiement en deux grandes tuiles,
   total et bouton « Commander pour X F ». Le reste de la page est rendu inerte (`inert`), Échap la ferme, le focus y entre
   et revient au panier flottant.
-- **Le suivi est un grand bloc par commande** : l'état en gros titre, une grande icône (la casserole fume pendant la
-  préparation, la cloche sonne une fois quand c'est prêt), le montant en gros quand il faut payer, le numéro de carte en gros
+- **Le suivi est un grand bloc par commande** : l'état en gros titre, une grande icône (la casserole est fixe, avec sa vapeur dessinée ;
+  la cloche sonne une seule fois quand c'est prêt), le montant en gros quand il faut payer, le numéro de carte en gros
   quand c'est prêt, puis la frise Payée / En préparation / Prête / Servie. Une commande servie se réduit à une ligne.
 - **Icônes** : un seul jeu en SVG en ligne, dessiné pour le projet (trait de 2, coins ronds), dans `client.js` (`ICONS`).
   Toujours `aria-hidden` : le sens est dit par le texte à côté.

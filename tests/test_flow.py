@@ -2211,3 +2211,17 @@ def test_qr_code_with_logo_can_still_be_scanned():
         small = cv2.GaussianBlur(cv2.resize(arr, None, fx=0.4, fy=0.4, interpolation=cv2.INTER_AREA), (3, 3), 0)
         for image in (arr, small):
             assert cv2.QRCodeDetector().detectAndDecode(image)[0] == url
+
+
+def test_ecran_client_pas_de_mouvement_en_boucle_et_icones_de_plats():
+    """Aucun mouvement infini à côté du texte (hors squelette de chargement), et chaque famille de plats a son icône dessinée."""
+    import pathlib, re
+    static = pathlib.Path(__file__).resolve().parent.parent / "app" / "static"
+    css = (static / "client.css").read_text(encoding="utf-8")
+    loops = [l for l in css.splitlines() if "infinite" in l and "shimmer" not in l]
+    assert not loops, loops                                           # la vapeur de la casserole est fixe
+    js = (static / "client.js").read_text(encoding="utf-8")
+    icons = set(re.findall(r'^  (\w+): \[', js, re.M))
+    families = set(re.findall(r'^  \["(\w+)", "', js, re.M))
+    assert families and families <= icons                             # chaque famille pointe vers une icône qui existe
+    assert "welcome" in (static / "client.html").read_text(encoding="utf-8")
