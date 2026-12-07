@@ -23,9 +23,13 @@ Tu corriges ce qu'ils ont trouvé, proprement, avec un test pour chaque correcti
 - Textes visibles en français simple, phrases courtes, verbes d'action constants, erreurs qui disent quoi faire.
 - Ne supprime, n'affaiblis ni ne désactive jamais un test pour obtenir du vert. Si un test te semble faux, explique pourquoi et demande.
 
-## Limites : arrête-toi et demande
+## Limites
 
-Arrête-toi et pose la question avant d'agir si la correction demande une **décision de produit** : supprimer ou migrer des données, changer ce qu'un rôle a le droit de voir, changer le comportement d'un paiement, ajouter un service externe ou une dépendance, changer le format d'une clé ou d'un mot de passe.
+Le propriétaire du projet a décidé qu'une faille trouvée par un audit se corrige **sans demander** (voir `CLAUDE.md`). Quand une faille impose un choix de produit
+(interdire une valeur, resserrer un droit, changer le comportement d'un paiement), **choisis l'option la plus sûre, applique-la avec un test, et documente-la** dans `docs/securite.md`.
+
+Arrête-toi et pose la question avant d'agir seulement pour : une action **destructrice ou irréversible** (supprimer ou migrer des données existantes, changer une clé ou un mot de passe réels,
+changer le format d'une clé ou d'un mot de passe), l'ajout d'un service externe ou d'une dépendance, ou un changement qui n'est pas la correction d'une faille.
 
 ## Git
 

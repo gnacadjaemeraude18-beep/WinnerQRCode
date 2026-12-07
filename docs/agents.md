@@ -29,9 +29,11 @@ Le testeur passe en premier : on veut un état des tests avant de relire. Le rel
 
 - Les agents « lecture seule » n'ont **pas** les outils de modification : ce n'est pas une promesse, c'est une limite technique.
   Un test (`tests/test_agents.py`) vérifie que le relecteur et l'agent sécurité n'obtiennent jamais `Edit` ni `Write`.
-- Le développeur s'arrête et pose la question dès qu'une correction demande une décision de produit : suppression ou migration de données,
-  droits d'un rôle, comportement d'un paiement, nouvelle dépendance ou nouveau service.
-- Aucun agent ne pousse de code. C'est vous qui décidez de ce qui part sur GitHub.
+- **Une faille trouvée par un audit se corrige sans demander** : décision du propriétaire du projet, écrite dans `CLAUDE.md`. Le développeur choisit l'option
+  la plus sûre, l'applique avec un test et la documente. Il s'arrête et pose la question seulement pour une action destructrice ou irréversible
+  (suppression ou migration de données existantes, clé ou mot de passe réels), une nouvelle dépendance ou un nouveau service, ou un changement qui n'est pas la correction d'une faille.
+- Les agents ne poussent jamais eux-mêmes. Une fois la suite entièrement verte, c'est l'orchestrateur (Claude, via `/revue`) qui commite et pousse sur la branche de travail,
+  comme l'a autorisé le propriétaire du projet pour les audits.
 - Les commits du développeur ne portent aucune mention d'auteur ou de co-auteur.
 
 ## Limites à connaître

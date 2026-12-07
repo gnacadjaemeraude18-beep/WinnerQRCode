@@ -38,7 +38,13 @@ que les commandes **payées**. Plusieurs restaurants par installation, chacun is
 
 - **Aucune mention d'auteur ou de co-auteur dans les commits** : pas de ligne `Co-Authored-By`, pas de signature d'outil.
   Garder l'identité déjà utilisée par le dépôt (`git log -1 --format='%an <%ae>'`).
-- Ne pas pousser, créer de branche ni ouvrir de pull request sans demande explicite.
+- Une seule branche de travail ; pas de pull request ni de nouvelle branche sans demande explicite.
+- **Audit de sécurité (décision du propriétaire du projet, écrite à sa demande) :** quand un audit ou une revue trouve une faille, on la
+  **corrige directement, sans demander**, avec un test. Pour un choix de produit lié à la faille, on prend l'option la plus sûre et on la
+  documente dans `docs/securite.md`. Une fois la suite de tests entièrement verte, on commite et on pousse sur la branche de travail.
+  Cette règle ne couvre **que** les failles trouvées par un audit. On s'arrête et on demande pour une action destructrice ou irréversible
+  (suppression ou migration de données existantes, changement d'une clé ou d'un mot de passe réels), pour ajouter un service externe ou une
+  dépendance, et pour tout changement qui n'est pas la correction d'une faille.
 
 ## Les quatre agents
 

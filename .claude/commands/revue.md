@@ -11,8 +11,10 @@ Fais une revue complète de WinnerQRCode avec les quatre agents du projet, dans 
 2. **Agents `relecteur` et `securite`**, en parallèle : ils lisent le code (et les tests ajoutés) sans rien modifier.
    Donne à chacun la cible et le rapport du testeur.
 3. **Agent `developpeur`** : donne-lui les trois rapports. Il corrige, avec un test pour chaque point, et relance toute la suite.
-   S'il rencontre une décision de produit (données, droits, paiement, dépendance), il s'arrête et pose la question : transmets-la-moi.
+   Il corrige les failles sans demander, en choisissant l'option la plus sûre et en la documentant. Il ne s'arrête que pour une action
+   destructrice ou irréversible, une nouvelle dépendance, ou un changement qui n'est pas la correction d'une faille : transmets-moi alors la question.
 4. **Synthèse honnête** : ce qui a été trouvé, ce qui est corrigé, ce qui reste (et pourquoi), le résultat final de la suite de tests,
    et ce qu'aucun agent ne peut confirmer (serveur réel, opérateur de paiement, téléphones, expert externe).
 
-Ne fais aucun `git push`, aucune branche ni pull request : demande-moi d'abord.
+Une fois la suite de tests entièrement verte, commite (messages en français, sans mention d'auteur) puis fais un `git push` sur la branche de travail :
+le propriétaire du projet l'a autorisé pour les audits (voir `CLAUDE.md`). Aucune autre branche, aucune pull request.
